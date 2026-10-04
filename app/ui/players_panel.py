@@ -15,6 +15,7 @@ from PIL import Image
 from app.core.app_config import AppConfig
 from app.core.players import OP_LEVELS
 from app.core.server_events import ServerEvent
+from app.services import player_heads
 from app.services.player_heads import fetch_head
 from app.ui.formatting import format_duration, format_relative
 from app.ui.icons import icon
@@ -347,7 +348,7 @@ class PlayersPanel(ctk.CTkFrame):
                     or player_uuid in self._heads_pending):
                 continue
             self._heads_pending.add(player_uuid)
-            self.run_async(lambda u=player_uuid: self._fetch_head(u))
+            player_heads.submit(lambda u=player_uuid: self._fetch_head(u))
 
     def _fetch_head(self, player_uuid: str):
         image = None

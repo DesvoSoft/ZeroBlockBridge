@@ -81,6 +81,22 @@ def resolve_data_dir() -> Path:
         from app.ui.first_run_dialog import ask_data_dir
         data_dir = ask_data_dir(exe_dir)
 
-    _write_marker(marker_path, data_dir)
+    if _drive_missing(_read_marker(marker_path)):
+        # The chosen data folder sits on a drive that is not connected right
+        # now. Use the fallback for this session but keep the marker, so the
+        # servers are found again once the drive is back.
+        logger.warning("Data drive unavailable; using %s for this session only", data_dir)
+    else:
+        _write_marker(marker_path, data_dir)
     os.environ["ZBB_DATA_DIR"] = str(data_dir)
     return data_dir
+
+
+def _drive_missing(path: Path | None) -> bool:
+    """True when `path` is on a drive/root that does not exist at the moment."""
+    if path is None or not path.anchor:
+        return False
+    try:
+        return not Path(path.anchor).exists()
+    except OSError:
+        return True

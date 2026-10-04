@@ -7,7 +7,9 @@ instead of asking for those.
 
 import logging
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -23,6 +25,22 @@ HEAD_CACHE_DIR = BASE_DIR / ".zbb_cache" / "player_heads"
 # Skins change rarely; refresh a few times a week at most.
 MAX_AGE_SECONDS = 3 * 24 * 3600
 _TIMEOUT = 8
+# After a failed download, leave that head alone for a while: every roster
+# refresh used to re-queue every failed UUID at the full timeout.
+RETRY_AFTER_SECONDS = 600
+_failed_at: dict = {}
+_failed_lock = threading.Lock()
+# Its own pool: head downloads must never queue ahead of Start/Stop or the
+# memory sampler on the UI's worker pool when mc-heads.net is slow.
+HEAD_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="PlayerHead")
+
+
+def submit(task) -> None:
+    """Run a head-loading task on the dedicated pool (no-op after shutdown)."""
+    try:
+        HEAD_EXECUTOR.submit(task)
+    except RuntimeError as e:
+        logger.debug("Head task dropped (pool shut down): %s", e)
 
 
 def head_cache_path(player_uuid: str, size: int) -> Path:
@@ -43,14 +61,23 @@ def fetch_head(player_uuid: str, size: int = 64) -> Optional[Path]:
             return path
     except OSError:
         pass
+    key = path.name
+    with _failed_lock:
+        failed = _failed_at.get(key)
+    if failed is not None and time.time() - failed < RETRY_AFTER_SECONDS:
+        return path if path.exists() else None
     tmp = path.with_suffix(".part")
     try:
         HEAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         stream_to_file(HEAD_URL.format(uuid=player_uuid.replace("-", ""), size=size), tmp, timeout=_TIMEOUT)
         os.replace(tmp, path)
+        with _failed_lock:
+            _failed_at.pop(key, None)
         return path
     except (requests.RequestException, OSError) as exc:
         logger.debug("Head download failed for %s: %s", player_uuid, exc)
+        with _failed_lock:
+            _failed_at[key] = time.time()
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

@@ -38,6 +38,7 @@ def assign_to_job(pid: int) -> None:
         from ctypes import wintypes
 
         kernel32 = ctypes.windll.kernel32
+        _close_finished_jobs(kernel32)
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return
@@ -94,6 +95,35 @@ def assign_to_job(pid: int) -> None:
         _handles.append(job)
     except Exception as e:
         logger.debug("Job object assignment failed for pid %d: %s", pid, e)
+
+
+def _close_finished_jobs(kernel32) -> None:
+    """Close job handles that no longer hold a live process (one used to be
+    leaked per server or tunnel start). A job with any process still in it
+    is left alone: closing it is what kills them."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _Accounting(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_int64),
+            ("TotalKernelTime", ctypes.c_int64),
+            ("ThisPeriodTotalUserTime", ctypes.c_int64),
+            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    JobObjectBasicAccountingInformation = 1
+    for job in list(_handles):
+        info = _Accounting()
+        ok = kernel32.QueryInformationJobObject(
+            job, JobObjectBasicAccountingInformation, ctypes.byref(info), ctypes.sizeof(info), None)
+        if ok and info.ActiveProcesses == 0 and info.TotalProcesses > 0:
+            kernel32.CloseHandle(job)
+            _handles.remove(job)
 
 
 # ---------------------------------------------------------------------------
