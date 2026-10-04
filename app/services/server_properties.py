@@ -12,17 +12,28 @@ def _props_path(server_name: str | None = None, server_dir: str | None = None) -
     return os.path.join(SERVERS_DIR, server_name, "server.properties")
 
 
+def _read_lines(props_path: str) -> list[str]:
+    """Lines of server.properties. Minecraft writes UTF-8; a file saved by an
+    editor as ANSI (or with a BOM) must still load instead of raising."""
+    try:
+        with open(props_path, "r", encoding="utf-8-sig") as f:
+            return f.readlines()
+    except UnicodeDecodeError:
+        logger.warning("%s is not UTF-8; reading it as Latin-1", props_path)
+        with open(props_path, "r", encoding="latin-1") as f:
+            return f.readlines()
+
+
 def load_server_properties(server_name: str | None = None, server_dir: str | None = None) -> dict[str, str]:
     props_path = _props_path(server_name, server_dir)
     properties = {}
     if not os.path.exists(props_path):
         return properties
-    with open(props_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, value = line.split("=", 1)
-                properties[key.strip()] = value.strip()
+    for line in _read_lines(props_path):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            properties[key.strip()] = value.strip()
     return properties
 
 
@@ -35,8 +46,7 @@ def save_server_properties(server_name: str | None = None, server_dir: str | Non
         new_lines = [f"{k}={v}\n" for k, v in new_properties.items()]
         atomic_write_text(props_path, lambda f: f.writelines(new_lines))
         return
-    with open(props_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
+    lines = _read_lines(props_path)
     updated_keys = set()
     new_lines = []
     for line in lines:

@@ -670,7 +670,9 @@ class MCTunnelApp(ctk.CTk):
             try:
                 if not os.path.exists(SERVERS_DIR):
                     os.makedirs(SERVERS_DIR, exist_ok=True)
-                servers = [d for d in os.listdir(SERVERS_DIR) if os.path.isdir(os.path.join(SERVERS_DIR, d))]
+                # Dot-prefixed: ZBB's own work folders (a restore in progress).
+                servers = [d for d in os.listdir(SERVERS_DIR)
+                           if not d.startswith(".") and os.path.isdir(os.path.join(SERVERS_DIR, d))]
             except OSError as e:
                 logger.warning("Failed to scan servers: %s", e)
                 servers = []
@@ -704,6 +706,13 @@ class MCTunnelApp(ctk.CTk):
                 item.pack(fill="x", padx=5, pady=5)
                 self.server_items[s] = item
         self.server_console.log(f"[System] Loaded {len(servers)} servers.")
+        # Rebuilt rows start idle: put the selection ring and the running LED
+        # back (the list is reloaded on every create / import / delete).
+        viewed = self.server_items.get(self.viewed_server)
+        if viewed is not None:
+            viewed.set_selected(True)
+        if self._server_phase is not None:
+            self._set_current_server_pill("online" if self._server_phase == "running" else "starting")
         self._restore_last_selection(servers)
 
     def _restore_last_selection(self, servers):
@@ -967,7 +976,25 @@ class MCTunnelApp(ctk.CTk):
 
     def edit_server_properties(self):
         if not self.viewed_server: return
-        ServerPropertiesEditor(self, self.viewed_server, logic, self.zbb_manager)
+        name = self.viewed_server
+
+        def _icon_changed():
+            item = self.server_items.get(name)
+            if item is not None:
+                item.refresh_icon()
+
+        ServerPropertiesEditor(self, name, logic, self.zbb_manager,
+                               on_saved=lambda: self._on_properties_saved(name), on_icon_changed=_icon_changed)
+
+    def _on_properties_saved(self, server_name):
+        """Header bits derived from the saved settings (players cap)."""
+        if self.viewed_server != server_name:
+            return
+        try:
+            self._max_players = int(load_server_properties(server_name).get("max-players", 20))
+        except (TypeError, ValueError, OSError):
+            self._max_players = None
+        self._refresh_players_badge()
 
     def update_console(self, text):
         # log() is thread-safe and batches: no per-line hop to the Tk thread.

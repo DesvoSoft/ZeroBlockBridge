@@ -873,19 +873,8 @@ class ServerListItem(ctk.CTkFrame):
         self.grid_columnconfigure(2, weight=0)
         self.grid_columnconfigure(3, weight=0)
 
-        icon_path = os.path.join(SERVERS_DIR, server_name, "server-icon.png")
-        self.icon_image = None
-        
-        if os.path.exists(icon_path):
-            try:
-                with Image.open(icon_path) as img_data:
-                    img_in_memory = img_data.copy()
-                    if img_in_memory.mode != "RGBA":
-                        img_in_memory = img_in_memory.convert("RGBA")
-                self.icon_image = ctk.CTkImage(img_in_memory, size=(40, 40))
-            except Exception as e:
-                logger.error("Error loading icon: %s", e)
-        
+        self.icon_image = self._load_icon_image()
+
         if self.icon_image is not None:
             self.lbl_icon = ctk.CTkLabel(self, text="", image=self.icon_image, width=40, height=40)
         else:
@@ -942,6 +931,28 @@ class ServerListItem(ctk.CTkFrame):
         # Add ToolTip if truncated
         if display_name != self.full_name:
             self.tooltip_ref = ToolTip(self, self.full_name)
+
+    def _load_icon_image(self):
+        icon_path = os.path.join(SERVERS_DIR, self.server_name, "server-icon.png")
+        if not os.path.exists(icon_path):
+            return None
+        try:
+            with Image.open(icon_path) as img_data:
+                img_in_memory = img_data.copy()
+                if img_in_memory.mode != "RGBA":
+                    img_in_memory = img_in_memory.convert("RGBA")
+            return ctk.CTkImage(img_in_memory, size=(40, 40))
+        except Exception as e:
+            logger.error("Error loading icon: %s", e)
+            return None
+
+    def refresh_icon(self):
+        """Pick up a server-icon.png changed from the properties editor."""
+        image = self._load_icon_image()
+        if image is None:
+            return
+        self.icon_image = image
+        self.lbl_icon.configure(image=image, text="", fg_color="transparent")
 
     def set_selected(self, selected: bool):
         self._selected = selected

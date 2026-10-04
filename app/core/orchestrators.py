@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 from app.core.server_events import ServerEvent
-from app.core.logic import Scheduler, BackupScheduler, get_server_meta
+from app.core.logic import Scheduler, BackupScheduler, get_server_meta, invalidate_meta_cache
 from app.services.backup_manager import BackupManager
 from app.core.app_config import AppConfig
 from app.core.constants import check_disk_space, SERVERS_DIR, ServerState
@@ -237,6 +237,37 @@ class BackupOrchestrator:
         finally:
             with self.manager._backup_lock:
                 self.manager._backup_in_progress = False
+
+    def create_manual_backup(self, server_name: str) -> tuple[Path | None, str | None]:
+        """Blocking user-requested backup. One backup at a time: it must not
+        overlap an auto-backup or a second click zipping the same folder."""
+        with self.manager._backup_lock:
+            if self.manager._backup_in_progress:
+                return None, "Another backup is already in progress. Try again shortly."
+            self.manager._backup_in_progress = True
+        try:
+            path, error = self.backup_live_world(server_name, reason="manual")
+            if path:
+                self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[System] Backup created: {path.name}")
+            return path, error
+        except Exception as e:
+            logger.exception("Manual backup failed")
+            return None, str(e)
+        finally:
+            with self.manager._backup_lock:
+                self.manager._backup_in_progress = False
+
+    def restore_backup(self, server_name: str, backup_path: str) -> bool:
+        """Blocking. Refused while that server is running or starting."""
+        if self.manager.is_server_active(server_name):
+            return False
+        ok = BackupManager(server_name).restore_backup(backup_path)
+        # The restored metadata.json must be re-read, not overwritten by the
+        # cached pre-restore copy on the next metadata write.
+        invalidate_meta_cache(server_name)
+        if ok:
+            self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[System] Backup restored: {Path(backup_path).name}")
+        return ok
 
     def delete_backup(self, server_name: str, backup_path: str) -> tuple[bool, str | None]:
         ok, error = BackupManager(server_name).delete_backup(backup_path)

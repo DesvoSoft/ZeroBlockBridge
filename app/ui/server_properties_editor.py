@@ -1,4 +1,5 @@
 import customtkinter as ctk
+import tkinter as tk
 from tkinter import filedialog
 import logging
 import os
@@ -14,7 +15,7 @@ from app.ui.win_effects import apply_rounded_corners
 from app.ui.icons import icon
 from app.services.backup_manager import BackupManager
 from app.services.server_properties import load_server_properties, save_server_properties, list_worlds
-from app.core.logic import BackupScheduler, get_server_meta, update_server_meta
+from app.core.logic import BackupScheduler, get_server_meta, parse_restart_time, update_server_meta
 from app.services.mrpack_installer import install_mrpack, MrpackCompatibilityError
 
 
@@ -118,6 +119,45 @@ TAB_LAYOUTS = {
     }
 }
 
+# What Minecraft uses when a key is absent from server.properties (a server
+# that has never run only has the few keys ZBB scaffolds). Shown in the
+# editor so a missing key reads as its real default, not as off/empty.
+VANILLA_DEFAULTS = {
+    "max-players": "20", "gamemode": "survival", "force-gamemode": "false", "difficulty": "easy",
+    "hardcore": "false", "enable-command-block": "false", "motd": "A Minecraft Server",
+    "level-seed": "", "level-name": "world", "level-type": "minecraft:normal",
+    "generate-structures": "true", "spawn-npcs": "true", "spawn-animals": "true", "spawn-monsters": "true",
+    "view-distance": "10", "simulation-distance": "10",
+    "server-port": "25565", "server-ip": "", "white-list": "false", "enforce-whitelist": "false",
+    "online-mode": "true", "network-compression-threshold": "256",
+    "enable-rcon": "false", "rcon.password": "", "rcon.port": "25575",
+    "pvp": "true", "allow-flight": "false", "allow-nether": "true", "spawn-protection": "16",
+    "max-tick-time": "60000", "player-idle-timeout": "0", "function-permission-level": "2",
+    "hide-online-players": "false", "log-ips": "true", "broadcast-console-to-ops": "true",
+    "broadcast-rcon-to-ops": "true", "require-resource-pack": "false", "sync-chunk-writes": "true",
+    "op-permission-level": "4", "prevent-proxy-connections": "false", "enforce-secure-profile": "true",
+}
+
+# Entries limited to digits while typing (a leading "-" for the signed ones).
+# Everything else is free text: seeds, IPs, URLs and passwords are not numbers
+# even when the current value is empty or happens to be all digits.
+_UNSIGNED_INT_KEYS = {"max-players", "view-distance", "simulation-distance", "server-port", "rcon.port",
+                      "spawn-protection", "player-idle-timeout"}
+_SIGNED_INT_KEYS = {"max-tick-time", "network-compression-threshold"}
+_PORT_KEYS = {"server-port": "Server Port", "rcon.port": "RCON Port"}
+_MIN_RAM_MB = 512
+
+
+def changed_properties(initial: dict, current: dict) -> dict:
+    """Keys whose value the user actually changed. Writing every visited
+    widget back used to add keys Minecraft had never been asked to set."""
+    return {key: value for key, value in current.items() if initial.get(key) != value}
+
+
+def validate_port(raw: str) -> bool:
+    return raw.isdigit() and 1 <= int(raw) <= 65535
+
+
 _LABEL_WORDS = {
     "npcs": "NPCs", "ip": "IP", "ips": "IPs", "rcon": "RCON", "pvp": "PvP",
     "op": "Operator", "ops": "Operators", "to": "to",
@@ -153,8 +193,10 @@ def property_label(key: str) -> str:
 
 
 class ServerPropertiesEditor(ZBBToplevel):
-    def __init__(self, parent, server_name, logic_module, zbb_manager=None):
+    def __init__(self, parent, server_name, logic_module, zbb_manager=None, on_saved=None, on_icon_changed=None):
         super().__init__(parent)
+        self._on_saved = on_saved
+        self._on_icon_changed = on_icon_changed
         self.title(f"Edit Properties - {server_name}")
         self.geometry("700x600")
         center_on_parent(self, parent, 700, 600)
@@ -177,17 +219,18 @@ class ServerPropertiesEditor(ZBBToplevel):
         header, _, _ = dialog_header(self, "Server Properties", f"{server_name} · {engine}")
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 0))
         
-        self._running_locked = bool(self.zbb_manager and self.zbb_manager.is_running()
-                                     and self.zbb_manager.current_server == server_name)
+        # Also while it is starting or restarting, not only once it runs.
+        self._running_locked = bool(self.zbb_manager and self.zbb_manager.is_server_active(server_name))
 
         if self._running_locked:
             banner = ctk.CTkLabel(
                 self, text="Server is running — settings that require a restart are locked. "
                            "Backups and Automation can still be changed live.",
                 font=self.font_small, text_color=AppConfig.COLOR_STATUS_STARTING,
-                anchor="w", wraplength=660,
+                anchor="w", justify="left",
             )
             banner.grid(row=1, column=0, sticky="ew", padx=15, pady=(10, 0))
+            self._wrap_to_width(banner)
             tabview_row = 2
         else:
             tabview_row = 1
@@ -242,6 +285,9 @@ class ServerPropertiesEditor(ZBBToplevel):
         
         # Tracking
         self.widgets = {}
+        self._backup_busy = False
+        # Value each widget showed when built; Save writes only what differs.
+        self._initial_values = {}
         self.loaded_tabs = set()
         
         # UI Variables for validation (initialized for lazy loading safety)
@@ -339,8 +385,7 @@ class ServerPropertiesEditor(ZBBToplevel):
         
         def load():
             backups = self.backup_manager.list_backups()
-            if self.winfo_exists():
-                self.after(0, lambda: self._populate_backups(backups, loading_lbl))
+            self._post(lambda: self._populate_backups(backups, loading_lbl))
             
         threading.Thread(target=load, daemon=True).start()
 
@@ -418,8 +463,7 @@ class ServerPropertiesEditor(ZBBToplevel):
 
         def worker():
             ok, error = self.zbb_manager.delete_backup(self.server_name, path)
-            if self.winfo_exists():
-                self.after(0, lambda: self._on_backup_deleted(ok, error))
+            self._post(lambda: self._on_backup_deleted(ok, error))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -428,15 +472,35 @@ class ServerPropertiesEditor(ZBBToplevel):
             ZBBDialog.info(self, "Error", f"Failed to delete backup.\n\n{error}", kind="error")
         self.refresh_backups()
 
-    def create_backup(self):
-        def worker():
-            path, error = self.backup_manager.create_backup()
+    def _post(self, fn) -> None:
+        """Run fn on the Tk thread if this dialog still exists. Worker threads
+        must not touch widgets (not even winfo_exists) themselves."""
+        def _run():
             if self.winfo_exists():
-                self.after(0, lambda: self._on_backup_created(path, error))
+                fn()
+        try:
+            self.after(0, _run)
+        except (RuntimeError, tk.TclError) as e:
+            logger.debug("Dialog closed before a background task finished: %s", e)
+
+    def create_backup(self):
+        if self._backup_busy:
+            return
+        self._backup_busy = True
+        self.btn_create_backup.configure(state="disabled", text="Backing up…")
+
+        def worker():
+            if self.zbb_manager:
+                path, error = self.zbb_manager.create_manual_backup(self.server_name)
+            else:
+                path, error = self.backup_manager.create_backup()
+            self._post(lambda: self._on_backup_created(path, error))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_backup_created(self, path, error):
+        self._backup_busy = False
+        self.btn_create_backup.configure(state="normal", text="Create Backup")
         if error and not path:
             ZBBDialog.info(self, "Error", f"Failed to create backup.\n\n{error}", kind="error")
         elif error:
@@ -460,22 +524,21 @@ class ServerPropertiesEditor(ZBBToplevel):
             try:
                 export_server(
                     self.server_name, dest_path,
-                    progress_callback=lambda msg: self.after(
-                        0, lambda m=msg: self.btn_export_pack.configure(text=m[:28])),
+                    progress_callback=lambda msg: self._post(
+                        lambda m=msg: self.btn_export_pack.configure(text=m[:28])),
                 )
             except (MigrationError, OSError) as e:
-                self.after(0, lambda e=e: ZBBDialog.info(self, "Export Failed", str(e), kind="error"))
+                self._post(lambda e=e: ZBBDialog.info(self, "Export Failed", str(e), kind="error"))
                 return
             finally:
-                self.after(0, lambda: self.btn_export_pack.configure(state="normal", text="Export as .zbbpack"))
-            self.after(0, lambda: ZBBDialog.info(
+                self._post(lambda: self.btn_export_pack.configure(state="normal", text="Export as .zbbpack"))
+            self._post(lambda: ZBBDialog.info(
                 self, "Export Complete", f"Server '{self.server_name}' exported to:\n\n{dest_path}"))
 
         threading.Thread(target=_export, daemon=True).start()
 
     def _server_is_running(self) -> bool:
-        runner = getattr(self.zbb_manager, "server_runner", None) if self.zbb_manager else None
-        return bool(runner and runner.running)
+        return bool(self.zbb_manager and self.zbb_manager.is_server_active(self.server_name))
 
     def restore_backup(self, path: str):
 
@@ -495,9 +558,11 @@ class ServerPropertiesEditor(ZBBToplevel):
             return
 
         def worker():
-            success = self.backup_manager.restore_backup(path)
-            if self.winfo_exists():
-                self.after(0, lambda: self._on_backup_restored(success))
+            if self.zbb_manager:
+                success = self.zbb_manager.restore_backup(self.server_name, path)
+            else:
+                success = self.backup_manager.restore_backup(path)
+            self._post(lambda: self._on_backup_restored(success))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -601,6 +666,8 @@ class ServerPropertiesEditor(ZBBToplevel):
         backup = self.var_backup_restart.get()
         mode = self.var_schedule_mode.get()
 
+        # Values were validated by save_properties; a disabled schedule skips
+        # that, so fall back to defaults rather than store what is in the box.
         if mode == "Interval":
             interval = 6
             try:
@@ -609,7 +676,7 @@ class ServerPropertiesEditor(ZBBToplevel):
                 logger.warning("Invalid interval input, using default 6")
             self.scheduler.set_restart_schedule(enabled, interval_hours=interval, backup_on_restart=backup)
         else:
-            time_val = self.entry_time.get()
+            time_val = self.entry_time.get() if parse_restart_time(self.entry_time.get()) else "03:00"
             self.scheduler.set_restart_schedule(enabled, restart_time=time_val, backup_on_restart=backup)
 
         # Save auto-backup config
@@ -631,15 +698,22 @@ class ServerPropertiesEditor(ZBBToplevel):
             return True
         return False
 
-    def _create_widget(self, parent, widget_type, val, options=None):
+    def validate_signed_int(self, P):
+        digits = P[1:] if P.startswith("-") else P
+        return digits == "" or digits.isdigit()
+
+    def _create_widget(self, parent, widget_type, val, options=None, key=None):
         compact_height = 28
-        vcmd = (self.register(self.validate_int), '%P')
-        
+
         if widget_type == "entry":
             widget = ctk.CTkEntry(parent, height=compact_height)
-            if str(val).isdigit() or val == "":
-                widget.configure(validate="key", validatecommand=vcmd)
+            # Insert before attaching validation: the current value is kept
+            # as-is even when it would not pass (hand-edited files).
             widget.insert(0, str(val))
+            if key in _UNSIGNED_INT_KEYS:
+                widget.configure(validate="key", validatecommand=(self.register(self.validate_int), '%P'))
+            elif key in _SIGNED_INT_KEYS:
+                widget.configure(validate="key", validatecommand=(self.register(self.validate_signed_int), '%P'))
             widget.pack(fill="x", expand=True, pady=0)
         elif widget_type == "checkbox":
             widget = _bare_switch(parent, height=compact_height)
@@ -647,11 +721,22 @@ class ServerPropertiesEditor(ZBBToplevel):
                 widget.select()
             widget.pack(anchor="e", pady=0)
         elif widget_type == "dropdown":
+            if val and val not in options:
+                # A value outside the usual choices (legacy numeric gamemode,
+                # a datapack world type) stays selectable instead of being
+                # silently replaced by the first option on Save.
+                options = [*options, val]
             widget = ctk.CTkOptionMenu(parent, values=options, height=compact_height)
             if val in options:
                 widget.set(val)
             widget.pack(fill="x", expand=True, pady=0)
         return widget
+
+    @staticmethod
+    def _widget_value(widget, widget_type) -> str:
+        if widget_type == "checkbox":
+            return "true" if widget.get() == 1 else "false"
+        return widget.get()
 
     def create_section_frame(self, parent, title):
         """Creates a modern 'Card' container for a group of settings."""
@@ -723,10 +808,11 @@ class ServerPropertiesEditor(ZBBToplevel):
         
         val = self.properties.get(key)
         if val is None:
-            val = default_val if default_val is not None else ""
-            
-        widget = self._create_widget(ctrl_frame, widget_type, val, options)
+            val = default_val if default_val is not None else VANILLA_DEFAULTS.get(key, "")
+
+        widget = self._create_widget(ctrl_frame, widget_type, val, options, key=key)
         self.widgets[key] = (widget, widget_type)
+        self._initial_values[key] = self._widget_value(widget, widget_type)
 
     # Keys where the enable/spawn/white-list/... substring heuristic below
     # doesn't apply but the value is still a vanilla true/false toggle.
@@ -815,6 +901,7 @@ class ServerPropertiesEditor(ZBBToplevel):
         # Removed font argument from mc_l due to CTk scaling limitations
             
         self.widgets["motd"] = (self.entry_motd, "entry")
+        self._initial_values["motd"] = self.entry_motd.get()
         self._update_motd_preview()
 
         # 2. Resources Section
@@ -900,7 +987,7 @@ class ServerPropertiesEditor(ZBBToplevel):
                 summary = install_mrpack(
                     mrpack_path=mrpack_path,
                     server_name=self.server_name,
-                    progress_callback=lambda msg: self.after(0, lambda m=msg: self._set_mrpack_status(m)),
+                    progress_callback=lambda msg: self._post(lambda m=msg: self._set_mrpack_status(m)),
                     server_type=meta.get("type"),
                     mc_version=meta.get("version"),
                 )
@@ -910,25 +997,36 @@ class ServerPropertiesEditor(ZBBToplevel):
                 if summary.get("failed"):
                     parts.append(f"{summary['failed']} failed")
                 text = ", ".join(parts)
-                self.after(0, lambda t=text: self._set_mrpack_status(t, kind="success"))
+                self._post(lambda t=text: self._set_mrpack_status(t, kind="success"))
             except MrpackCompatibilityError as exc:
-                self.after(0, lambda e=exc: self._set_mrpack_status(f"Incompatible: {e}", kind="error"))
-                self.after(0, lambda e=exc: ZBBDialog.info(
+                self._post(lambda e=exc: self._set_mrpack_status(f"Incompatible: {e}", kind="error"))
+                self._post(lambda e=exc: ZBBDialog.info(
                     self, "Incompatible Modpack", str(e), kind="warning"))
             except Exception as exc:
                 logger.error("mrpack import failed: %s", exc)
-                self.after(0, lambda e=exc: self._set_mrpack_status(f"Import failed: {e}", kind="error"))
+                self._post(lambda e=exc: self._set_mrpack_status(f"Import failed: {e}", kind="error"))
             finally:
-                self.after(0, lambda: self.btn_mrpack.configure(state="normal"))
+                self._post(lambda: self.btn_mrpack.configure(state="normal"))
 
         threading.Thread(target=_import, daemon=True).start()
 
+    @staticmethod
+    def _wrap_to_width(label) -> None:
+        """Wrap a hint to the width it is actually given (the dialog resizes)."""
+        def _rewrap(event):
+            width = label._reverse_widget_scaling(event.width)
+            if abs(width - label.cget("wraplength")) > 2:
+                label.configure(wraplength=width)
+        label.bind("<Configure>", _rewrap, add="+")
+
     def setup_world_tab(self):
-        ctk.CTkLabel(
+        hint = ctk.CTkLabel(
             self.frame_world,
             text="Changing the active world requires the server to be stopped for the change to take effect.",
-            font=self.font_small, text_color=AppConfig.COLOR_TEXT_GRAY, anchor="w", wraplength=600,
-        ).pack(fill="x", padx=15, pady=(4, 0))
+            font=self.font_small, text_color=AppConfig.COLOR_TEXT_GRAY, anchor="w", justify="left",
+        )
+        hint.pack(fill="x", padx=15, pady=(4, 0))
+        self._wrap_to_width(hint)
         self._build_tab_from_config(self.frame_world, "World")
 
     def setup_network_tab(self):
@@ -952,9 +1050,9 @@ class ServerPropertiesEditor(ZBBToplevel):
             title="Select Server Icon",
             filetypes=[("Images", "*.png;*.jpg;*.jpeg")]
         )
-        if file_path:
-            if self.logic.save_server_icon(self.server_name, file_path):
-                pass
+        # Applied right away (not on Save), so tell the owner now.
+        if file_path and self.logic.save_server_icon(self.server_name, file_path) and self._on_icon_changed:
+            self._on_icon_changed()
 
     def _update_motd_preview(self, event=None):
         text = self.entry_motd.get()
@@ -973,48 +1071,95 @@ class ServerPropertiesEditor(ZBBToplevel):
                 self.motd_preview.insert("end", p, current_tag)
         self.motd_preview.configure(state="disabled")
 
-    def save_properties(self):
-        # 1. Validate RAM (General Tab)
-        if self.entry_ram:
-            ram_input = self.entry_ram.get()
-            if not ram_input.isdigit():
-                self.entry_ram.configure(border_color=AppConfig.COLOR_BTN_DANGER)
-                self.tabview.set("General")
-                ZBBDialog.info(self, "Invalid Input", "RAM Allocation must be a whole number (MB).", kind="error")
-                return
-            self.entry_ram.configure(border_color=(AppConfig.COLOR_BORDER_LIGHT, AppConfig.COLOR_BORDER_DARK))
-            
-            try:
-                ram = int(ram_input)
-                self.logic.set_server_ram(self.server_name, ram)
-            except ValueError:
-                logger.warning("Invalid RAM input: %s", ram_input)
+    def _system_ram_mb(self) -> int | None:
+        try:
+            import psutil
+            return int(psutil.virtual_memory().total / (1024 * 1024))
+        except (ImportError, OSError) as e:
+            logger.debug("System RAM unavailable: %s", e)
+            return None
 
-        # 2. Validate Automation Interval (Automation Tab)
-        if self.var_auto_restart and self.var_auto_restart.get():
-            interval_input = self.entry_interval.get()
-            if not interval_input.isdigit():
-                self.entry_interval.configure(border_color=AppConfig.COLOR_BTN_DANGER)
-                self.tabview.set("Automation")
-                ZBBDialog.info(self, "Invalid Input", "Restart Interval must be a whole number (Hours).", kind="error")
-                return
-            self.entry_interval.configure(border_color=(AppConfig.COLOR_BORDER_LIGHT, AppConfig.COLOR_BORDER_DARK))
+    def _validation_errors(self):
+        """Yield (tab, widget, message) for every field that cannot be saved.
+        Only built tabs are checked: untouched tabs keep their stored values."""
+        if self.entry_ram:
+            raw = self.entry_ram.get().strip()
+            total = self._system_ram_mb()
+            if not raw.isdigit() or int(raw) < _MIN_RAM_MB:
+                yield "General", self.entry_ram, f"RAM Allocation must be a whole number of MB, at least {_MIN_RAM_MB}."
+            elif total and int(raw) > total:
+                yield "General", self.entry_ram, (
+                    f"RAM Allocation ({raw} MB) is more than this PC has ({total} MB). "
+                    "The server would fail to start.")
+
+        if "max-players" in self.widgets:
+            widget = self.widgets["max-players"][0]
+            if not widget.get().isdigit() or int(widget.get()) < 1:
+                yield "General", widget, "Max Players must be a whole number, at least 1."
+
+        for key, label in _PORT_KEYS.items():
+            if key in self.widgets:
+                widget = self.widgets[key][0]
+                if not validate_port(widget.get().strip()):
+                    yield "Network", widget, f"{label} must be a number between 1 and 65535."
+
+        if self.var_auto_restart is not None and self.var_auto_restart.get():
+            if self.var_schedule_mode.get() == "Interval":
+                raw = self.entry_interval.get().strip()
+                if not raw.isdigit() or int(raw) < 1:
+                    yield "Automation", self.entry_interval, "Restart Interval must be a whole number of hours, at least 1."
+            elif parse_restart_time(self.entry_time.get()) is None:
+                yield "Automation", self.entry_time, "Daily Time must be a time of day in 24-hour HH:MM format, e.g. 03:00."
+
+        if getattr(self, "var_auto_backup", None) is not None and self.var_auto_backup.get():
+            raw = self.entry_bk_interval.get().strip()
+            if not raw.isdigit() or int(raw) < 1:
+                yield "Automation", self.entry_bk_interval, "Auto-Backup Interval must be a whole number of hours, at least 1."
+            raw = self.entry_bk_retention.get().strip()
+            if not raw.isdigit() or int(raw) < 1:
+                yield "Automation", self.entry_bk_retention, "Keep (last N backups) must be at least 1."
+
+    def _show_validation_error(self, tab, widget, message) -> None:
+        widget.configure(border_color=AppConfig.COLOR_BTN_DANGER)
+        self.tabview._segmented_button.set(tab)
+        self.tabview._segmented_button_callback(tab)
+        widget.focus_set()
+        ZBBDialog.info(self, "Invalid Input", message, kind="error")
+
+    def save_properties(self):
+        # Validate everything first: nothing is written when any field is bad.
+        normal_border = (AppConfig.COLOR_BORDER_LIGHT, AppConfig.COLOR_BORDER_DARK)
+        errors = list(self._validation_errors())
+        bad_widgets = {id(widget) for _tab, widget, _msg in errors}
+        for widget in self._validated_entries():
+            if id(widget) not in bad_widgets:
+                widget.configure(border_color=normal_border)
+        if errors:
+            self._show_validation_error(*errors[0])
+            return
+
+        if self.entry_ram:
+            self.logic.set_server_ram(self.server_name, int(self.entry_ram.get().strip()))
 
         self.save_automation()
 
-        new_props = {}
-        for key, (widget, w_type) in self.widgets.items():
-            if w_type == "entry":
-                new_props[key] = widget.get()
-            elif w_type == "checkbox":
-                new_props[key] = "true" if widget.get() == 1 else "false"
-            elif w_type == "dropdown":
-                new_props[key] = widget.get()
-                
-        save_server_properties(self.server_name, new_properties=new_props)
+        current = {key: self._widget_value(widget, w_type) for key, (widget, w_type) in self.widgets.items()}
+        new_props = changed_properties(self._initial_values, current)
+        if new_props:
+            save_server_properties(self.server_name, new_properties=new_props)
         if "Launch" in self.loaded_tabs:
             self.save_launch_settings()
+        on_saved = self._on_saved
         self.destroy()
+        if on_saved:
+            on_saved()
+
+    def _validated_entries(self):
+        candidates = [self.entry_ram, self.entry_interval, getattr(self, "entry_time", None),
+                      getattr(self, "entry_bk_interval", None), getattr(self, "entry_bk_retention", None)]
+        candidates += [self.widgets[key][0] for key in ("max-players", *_PORT_KEYS) if key in self.widgets]
+        return [w for w in candidates if w is not None]
+
     def _grid_help_icon(self, parent, row, text):
         """Small '?' badge with a tooltip, in the help column of a section card."""
         help_icon = ctk.CTkLabel(parent, text="?", font=self.font_small,

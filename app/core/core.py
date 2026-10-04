@@ -401,6 +401,14 @@ class ZBBManager:
         """Resident memory (bytes) of the running server, or None."""
         return self.server_orchestrator.memory_usage_bytes()
 
+    def create_manual_backup(self, server_name: str) -> tuple[Optional[Any], Optional[str]]:
+        """Blocking -- call from a worker thread, never the Tk main loop."""
+        return self.backup_orchestrator.create_manual_backup(server_name)
+
+    def restore_backup(self, server_name: str, backup_path: str) -> bool:
+        """Blocking -- call from a worker thread, never the Tk main loop."""
+        return self.backup_orchestrator.restore_backup(server_name, backup_path)
+
     def delete_backup(self, server_name: str, backup_path: str) -> tuple[bool, Optional[str]]:
         return self.backup_orchestrator.delete_backup(server_name, backup_path)
 
