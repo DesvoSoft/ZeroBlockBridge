@@ -31,6 +31,11 @@ def _safe_remove(path: str) -> None:
         logger.warning("Could not remove %s: %s", path, exc)
 
 
+def _safe_remove_if_exists(path: str) -> None:
+    if os.path.exists(path):
+        _safe_remove(path)
+
+
 def download_with_verification(
     url: str,
     dest_path: str,
@@ -51,16 +56,26 @@ def download_with_verification(
     Returns:
         (success: bool, file_path: str | None, error: str | None)
     """
+    # Downloaded next to the destination and swapped in only once complete
+    # and verified: a dropped connection must not leave a truncated jar under
+    # the final name (or truncate the working jar of a same-name mod update).
+    part_path = f"{dest_path}.part"
     for attempt in range(1, max_retries + 1):
         try:
             try:
-                actual = stream_to_file(url, dest_path, timeout=60, progress_callback=progress_callback)
+                actual = stream_to_file(url, part_path, timeout=60, progress_callback=progress_callback)
+            except requests.RequestException:
+                # A subclass of OSError: must reach the retry handler below,
+                # not the disk-error branches.
+                raise
             except PermissionError as exc:
+                _safe_remove_if_exists(part_path)
                 return False, None, (
                     f"Permission denied writing to {dest_path}. Close any program "
                     f"using this file (e.g. antivirus scan) or check folder permissions: {exc}"
                 )
             except OSError as exc:
+                _safe_remove_if_exists(part_path)
                 return False, None, f"Failed to write {dest_path}: {exc}"
 
             if progress_callback:
@@ -75,11 +90,11 @@ def download_with_verification(
                         expected_sha1, actual,
                     )
                     if attempt < max_retries:
-                        _safe_remove(dest_path)
+                        _safe_remove(part_path)
                         time.sleep(RETRY_DELAY)
                         continue
                     else:
-                        _safe_remove(dest_path)
+                        _safe_remove(part_path)
                         return False, None, (
                             f"Download corruption persisted after {max_retries} attempts. "
                             f"Expected SHA1: {expected_sha1}, got: {actual}"
@@ -92,12 +107,22 @@ def download_with_verification(
                     os.path.basename(dest_path),
                 )
 
+            try:
+                os.replace(part_path, dest_path)
+            except PermissionError as exc:
+                _safe_remove_if_exists(part_path)
+                return False, None, (
+                    f"Permission denied writing to {dest_path}. Close any program "
+                    f"using this file (e.g. antivirus scan) or check folder permissions: {exc}"
+                )
+            except OSError as exc:
+                _safe_remove_if_exists(part_path)
+                return False, None, f"Failed to write {dest_path}: {exc}"
             return True, dest_path, None
 
         except requests.RequestException as exc:
             logger.error("Download failed (attempt %d/%d): %s", attempt, max_retries, exc)
-            if os.path.exists(dest_path):
-                _safe_remove(dest_path)
+            _safe_remove_if_exists(part_path)
             if attempt < max_retries:
                 time.sleep(RETRY_DELAY)
             else:
