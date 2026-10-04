@@ -1,5 +1,6 @@
 import logging
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -10,6 +11,15 @@ import requests
 from app.core.server_events import EventBus, ServerEvent
 
 logger = logging.getLogger(__name__)
+
+_WEBHOOK_PATH_RE = re.compile(r"(webhooks/)[^\s'\")>]+")
+
+
+def redact_webhook(text: str) -> str:
+    """Strip the webhook id/token from an error message. `requests` puts the
+    full URL in its exceptions, and the token alone is enough to post to the
+    channel: it must not reach the log file or the UI."""
+    return _WEBHOOK_PATH_RE.sub(r"\1<redacted>", text)
 
 _RATE_LIMIT_SECONDS = 2
 _POST_TIMEOUT = 10
@@ -240,7 +250,12 @@ class DiscordWebhookService:
                 event_type, data = self._queue.get(timeout=1)
             except queue.Empty:
                 continue
-            self._post(event_type, data)
+            try:
+                self._post(event_type, data)
+            except Exception as e:
+                # One bad payload or template must not end notifications for
+                # the rest of the session.
+                logger.error("Discord notification dropped (%s): %s", type(e).__name__, redact_webhook(str(e)))
             time.sleep(_RATE_LIMIT_SECONDS)
 
     def _post(self, event_type: str, data) -> None:
@@ -282,7 +297,7 @@ class DiscordWebhookService:
             try:
                 resp = requests.post(self._url, json=payload, timeout=_POST_TIMEOUT)
             except Exception as e:
-                logger.warning("Discord webhook post failed: %s", e)
+                logger.warning("Discord webhook post failed: %s", redact_webhook(str(e)))
                 return
             if resp.status_code == 429 and attempt == 0:
                 retry_after = float(_RATE_LIMIT_SECONDS)
@@ -411,4 +426,4 @@ class DiscordWebhookService:
                 return True, ""
             return False, f"Discord returned HTTP {resp.status_code}"
         except requests.RequestException as e:
-            return False, str(e)
+            return False, redact_webhook(str(e))

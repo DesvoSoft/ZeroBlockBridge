@@ -83,7 +83,7 @@ def get_required_java(mc_version: str) -> int:
         Java major version (8, 16, 17, 21, 25). Versions newer than the
         matrix get the newest known requirement; unparseable ones get 17.
     """
-    mc = _parse_mc_version(mc_version)
+    mc = _parse_mc_version(str(mc_version or ""))
     for mc_min, mc_max, java_major in _MC_JAVA_MAP:
         if _parse_mc_version(mc_min) <= mc <= _parse_mc_version(mc_max):
             return java_major
@@ -119,7 +119,12 @@ def parse_java_version(version_output: str) -> tuple:
     Returns:
         (major, minor, patch) tuple. (0, 0, 0) on failure.
     """
-    for line in version_output.strip().splitlines():
+    # "Picked up _JAVA_OPTIONS: -Xmx512M" precedes the version line whenever
+    # that variable is set (common on players' PCs) and used to parse as
+    # "Java 512". Prefer the line that actually says "version".
+    lines = [ln for ln in version_output.strip().splitlines() if not ln.lstrip().startswith("Picked up")]
+    lines = [ln for ln in lines if "version" in ln.lower()] or lines
+    for line in lines:
         m = _VERSION_RE.search(line)
         if m:
             raw = m.group(1)

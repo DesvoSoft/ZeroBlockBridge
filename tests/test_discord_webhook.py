@@ -637,3 +637,29 @@ class TestDiscordWebhookSendTest:
             ok, error = DiscordWebhookService.send_test("http://example.com/hook")
         assert not ok
         assert "no route" in error
+
+
+class TestWebhookSecrecy:
+    def test_token_never_reaches_error_text(self):
+        from app.services.discord_webhook import DiscordWebhookService, redact_webhook
+        url = "http://127.0.0.1:9/api/webhooks/123456789/SECRET-token_abc"
+        assert "SECRET" not in redact_webhook(f"HTTPConnectionPool(host='x'): Max retries exceeded with url: {url} (Caused by X)")
+        ok, detail = DiscordWebhookService.send_test(url)
+        assert not ok and "SECRET" not in detail and "123456789" not in detail
+
+    def test_post_failure_log_is_redacted(self, caplog):
+        import logging
+        import requests
+        from unittest.mock import patch
+        from app.services.discord_webhook import DiscordWebhookService
+        from app.core.server_events import EventBus
+        url = "https://discord.com/api/webhooks/42/TOPSECRET"
+        service = DiscordWebhookService(url, EventBus(), enabled_events=set())
+        try:
+            with patch("app.services.discord_webhook.requests.post",
+                       side_effect=requests.ConnectionError(f"failed for url: {url}")), \
+                    caplog.at_level(logging.WARNING):
+                service._post_payload({"embeds": []})
+        finally:
+            service.stop()
+        assert "TOPSECRET" not in caplog.text and "redacted" in caplog.text

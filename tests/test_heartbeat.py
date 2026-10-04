@@ -54,6 +54,10 @@ class TestHeartbeatMonitor:
         "[12:00:00] [Server thread/INFO]: There are 2 of a max of 20 players online: Alex, Steve",
         "There are 0/20 players online:",
         "There are 0 out of maximum 20 players online.",
+        # Localised / plugin-reworded reply: any main-thread line proves the
+        # tick loop is alive while a probe is pending.
+        "[12:00:00] [Server thread/INFO]: Hay 0 de un máximo de 20 jugadores conectados:",
+        "[Server thread/INFO]: There are no updates available for WorldEdit",
     ])
     def test_list_reply_formats_clear_probe(self, line):
         hb = self._make()
@@ -63,9 +67,12 @@ class TestHeartbeatMonitor:
         assert hb._waiting_for_probe is False
 
     @pytest.mark.parametrize("line", [
-        "[Server thread/INFO]: There are no updates available for WorldEdit",
-        "<Steve> there are players online somewhere",
+        # Other threads keep logging while the main thread is hung.
+        "[12:00:00] [Async Chat Thread - #0/INFO]: <Steve> there are players online somewhere",
         "No players online",
+        # ZBB's own lines, including the echo of the probe itself.
+        "> list",
+        "[Watchdog] Server crashed (exit 1, boot_crash). Retry 1/3",
     ])
     def test_unrelated_lines_do_not_clear_probe(self, line):
         hb = self._make()
@@ -73,6 +80,15 @@ class TestHeartbeatMonitor:
         hb._waiting_for_probe = True
         hb.observe_line(line)
         assert hb._waiting_for_probe is True
+
+    def test_probe_echo_does_not_reset_the_silence_timer(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        hb = self._make()
+        hb._running = True
+        now[0] = 1400.0
+        hb.observe_line("> list")
+        assert hb._last_output == 1000.0
 
     def test_ignored_when_not_running(self):
         hb = self._make()

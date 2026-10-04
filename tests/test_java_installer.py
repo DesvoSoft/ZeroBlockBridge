@@ -468,3 +468,20 @@ class TestExtractArchive:
             archive_arg = mock_download.call_args[0][1]
             assert str(archive_arg).endswith(".tar.gz")
             mock_extract.assert_called_once()
+
+
+class TestJavaVersionBanner:
+    def test_java_options_banner_is_not_the_version(self):
+        from app.services.java_detector import parse_java_version
+        out = 'Picked up _JAVA_OPTIONS: -Xmx512M\nopenjdk version "21.0.4" 2024-07-16 LTS\nOpenJDK Runtime Environment'
+        assert parse_java_version(out) == (21, 0, 4)
+
+    def test_tool_options_banner_is_not_the_version(self):
+        from app.services.java_detector import parse_java_version
+        out = 'Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF8\njava version "1.8.0_381"'
+        assert parse_java_version(out)[0] == 8
+
+    def test_required_java_tolerates_missing_version(self):
+        from app.services.java_detector import get_required_java
+        assert get_required_java(None) == 17
+        assert get_required_java("") == 17

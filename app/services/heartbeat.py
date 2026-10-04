@@ -18,6 +18,13 @@ logger = logging.getLogger(__name__)
 # and chat lines) and could mark an unanswered probe as answered.
 PLAYER_LIST_REPLY_RE = re.compile(r"There are \d+\D.*players online")
 
+# Console lines ZBB writes itself (the echo of a sent command, watchdog and
+# system notices). They are not output of the server process: counting them
+# as such let the probe's own "> list" echo reset the silence timer.
+_MAIN_THREAD_TAG = "[Server thread/"
+_OWN_LINE_PREFIXES = ("> ", "[Watchdog]", "[System]", "[ZBBManager]", "[Security]", "[Error]",
+                      "[Warning]", "[UI]", "[ModInstall]")
+
 
 class HeartbeatMonitor:
     """Periodically checks server responsiveness by sending `list` and awaiting a reply.
@@ -54,11 +61,19 @@ class HeartbeatMonitor:
         self._events.unsubscribe(ServerEvent.CONSOLE_LINE, self.observe_line)
 
     def observe_line(self, line: str) -> None:
+        if not isinstance(line, str) or line.startswith(_OWN_LINE_PREFIXES):
+            return
         with self._lock:
             if not self._running: return
-            self._last_output = time.time()
-            if PLAYER_LIST_REPLY_RE.search(line):
-                self._last_response = time.time()
+            now = time.time()
+            self._last_output = now
+            # A probe is answered by the `list` reply, or by any line the
+            # server's main thread logs while it is pending: that thread is
+            # the one a zombie has stuck. Requiring the English reply alone
+            # killed healthy servers whose plugin or locale rewords it. Lines
+            # from other threads (async chat, netty) prove nothing.
+            if PLAYER_LIST_REPLY_RE.search(line) or (self._waiting_for_probe and _MAIN_THREAD_TAG in line):
+                self._last_response = now
                 self._waiting_for_probe = False
 
     def tick(self, now: float) -> None:
