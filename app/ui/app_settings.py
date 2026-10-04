@@ -20,6 +20,10 @@ import customtkinter as ctk
 from app.core.app_config import AppConfig
 from app.core.constants import BASE_DIR, JDK_CACHE_DIR, LOGS_DIR, SERVERS_DIR, VERSIONS_CACHE_FILE
 from app.services.discord_webhook import DiscordWebhookService, DEFAULT_EVENT_PREFS, TEMPLATE_PLACEHOLDERS
+from app.services.backup_mirror import (
+    DEFAULT_KEEP as MIRROR_DEFAULT_KEEP, SETTING_DIR as MIRROR_SETTING_DIR, SETTING_KEEP as MIRROR_SETTING_KEEP,
+    mirror_settings, validate_mirror_dir,
+)
 from app.services.disk_usage import dir_size, format_size
 from app.services.sanitizer import ALLOWLISTED_COMMANDS
 from app.services.settings_manager import SettingsManager
@@ -671,6 +675,8 @@ class AppSettingsDialog(ZBBToplevel):
             loc_row, "Open Folder", self._open_data_dir, icon_name="folder", width=120,
         ).grid(row=0, column=1, sticky="e")
 
+        self._build_backup_copy_card(scroll)
+
         card = self._card(
             scroll, "Disk usage",
             "Space used by ZBB data on this machine.",
@@ -689,6 +695,70 @@ class AppSettingsDialog(ZBBToplevel):
             icon_name="trash", width=160,
         )
         self.btn_clear_reports.pack(side="left", padx=(8, 0))
+
+    # --- Backup copy (second folder) ---
+    def _build_backup_copy_card(self, parent):
+        card = self._card(
+            parent, "Backup Copy",
+            "Copy every new backup to a second folder: another drive, a USB disk, or the folder of "
+            "OneDrive, Google Drive or Dropbox, which then uploads it. Backups kept next to the "
+            "servers do not survive a disk failure.",
+        )
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.grid(row=2, column=0, sticky="ew", padx=15, pady=(2, 6))
+        row.grid_columnconfigure(0, weight=1)
+        self._lbl_mirror_dir = ctk.CTkLabel(row, text="", font=AppConfig.FONT_BODY_SMALL, anchor="w")
+        self._lbl_mirror_dir.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self._ghost_button(row, "Choose Folder", self._choose_mirror_dir, icon_name="folder",
+                           width=130).grid(row=0, column=1, sticky="e")
+        self._btn_mirror_off = self._ghost_button(row, "Turn Off", self._clear_mirror_dir, width=90)
+        self._btn_mirror_off.grid(row=0, column=2, sticky="e", padx=(8, 0))
+
+        keep_row = ctk.CTkFrame(card, fg_color="transparent")
+        keep_row.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 12))
+        ctk.CTkLabel(keep_row, text="Copies to keep per server", font=AppConfig.FONT_BODY_SMALL,
+                     anchor="w").pack(side="left")
+        self._entry_mirror_keep = ctk.CTkEntry(
+            keep_row, width=60, height=28, corner_radius=AppConfig.RADIUS_BTN, justify="center",
+            validate="key", validatecommand=(self.register(lambda text: text == "" or text.isdigit()), "%P"))
+        self._entry_mirror_keep.insert(0, str(mirror_settings()[1]))
+        self._entry_mirror_keep.pack(side="left", padx=(10, 0))
+        self._entry_mirror_keep.bind("<FocusOut>", self._save_mirror_keep)
+        self._entry_mirror_keep.bind("<Return>", self._save_mirror_keep)
+        self._refresh_mirror_card()
+
+    def _refresh_mirror_card(self):
+        mirror_dir, _keep = mirror_settings()
+        if mirror_dir is None:
+            self._lbl_mirror_dir.configure(text="Off", text_color=AppConfig.COLOR_TEXT_GRAY)
+        else:
+            self._lbl_mirror_dir.configure(text=str(mirror_dir), text_color=AppConfig.COLOR_TEXT_PRIMARY)
+        self._btn_mirror_off.configure(state="disabled" if mirror_dir is None else "normal")
+
+    def _choose_mirror_dir(self):
+        from tkinter import filedialog
+        chosen = filedialog.askdirectory(parent=self, title="Folder for backup copies")
+        if not chosen:
+            return
+        error = validate_mirror_dir(Path(chosen), BASE_DIR / "backups")
+        if error:
+            ZBBDialog.info(self, "Backup Copy", error, kind="error")
+            return
+        self._settings.set(MIRROR_SETTING_DIR, str(Path(chosen)))
+        self._refresh_mirror_card()
+        Toast.show(self, "New backups will be copied there.", toast_type="success")
+
+    def _clear_mirror_dir(self):
+        self._settings.set(MIRROR_SETTING_DIR, "")
+        self._refresh_mirror_card()
+
+    def _save_mirror_keep(self, _event=None):
+        text = self._entry_mirror_keep.get().strip()
+        keep = int(text) if text.isdigit() and int(text) >= 1 else MIRROR_DEFAULT_KEEP
+        self._settings.set(MIRROR_SETTING_KEEP, keep)
+        if text != str(keep):
+            self._entry_mirror_keep.delete(0, "end")
+            self._entry_mirror_keep.insert(0, str(keep))
 
     def _open_data_dir(self):
         self._open_dir(BASE_DIR)
