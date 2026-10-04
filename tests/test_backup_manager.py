@@ -34,7 +34,7 @@ class TestBackupManager:
         bm = BackupManager("test_server")
         with patch.object(bm, "backup_dir", tmp_path):
             for i in range(3):
-                (tmp_path / f"backup_{i}.zip").touch()
+                (tmp_path / f"2025-01-0{i+1}_00-00-00.zip").touch()
             (tmp_path / "readme.txt").write_text("")
             bm._apply_retention(2)
             remaining_zip = [f for f in tmp_path.iterdir() if f.suffix == ".zip"]
@@ -198,3 +198,94 @@ class TestBackupManager:
         bm = BackupManager("test_server")
         with patch.object(bm, "backup_dir", tmp_path):
             assert bm.delete_backup(str(tmp_path / "2025-01-01_00-00-00.zip")) == (True, None)
+
+    def test_restore_never_touches_a_sibling_named_bak(self, tmp_path):
+        # "<name>_bak" may be another server's folder.
+        server = tmp_path / "servers" / "survival"
+        sibling = tmp_path / "servers" / "survival_bak"
+        backups = tmp_path / "backups"
+        for d in (server, sibling, backups):
+            d.mkdir(parents=True)
+        (server / "level.dat").write_text("v1")
+        (sibling / "world.dat").write_text("other server")
+
+        bm = BackupManager("test_server")
+        with patch.object(bm, "backup_dir", backups), patch.object(bm, "server_path", server):
+            snapshot, _ = bm.create_backup()
+            (server / "level.dat").write_text("v2")
+            assert bm.restore_backup(str(snapshot)) is True
+
+        assert (server / "level.dat").read_text() == "v1"
+        assert (sibling / "world.dat").read_text() == "other server"
+        assert sorted(p.name for p in (tmp_path / "servers").iterdir()) == ["survival", "survival_bak"]
+
+    def test_restore_keeps_a_junction_linked_server_in_place(self, tmp_path):
+        import subprocess
+        import sys
+        real = tmp_path / "elsewhere" / "myserver"
+        servers = tmp_path / "servers"
+        backups = tmp_path / "backups"
+        for d in (real, servers, backups):
+            d.mkdir(parents=True)
+        (real / "level.dat").write_text("v1")
+        link = servers / "myserver"
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], check=True, capture_output=True)
+        else:
+            link.symlink_to(real, target_is_directory=True)
+
+        bm = BackupManager("test_server")
+        with patch.object(bm, "backup_dir", backups), patch.object(bm, "server_path", link):
+            snapshot, _ = bm.create_backup()
+            (real / "level.dat").write_text("v2")
+            assert bm.restore_backup(str(snapshot)) is True
+            # A second restore used to fail on the leftover "_bak" junction.
+            assert bm.restore_backup(str(snapshot)) is True
+
+        assert (real / "level.dat").read_text() == "v1"
+        assert (link / "level.dat").read_text() == "v1"
+        assert [p.name for p in servers.iterdir()] == ["myserver"]
+        assert [p.name for p in (tmp_path / "elsewhere").iterdir()] == ["myserver"]
+
+    def test_failed_backup_leaves_no_archive(self, tmp_path):
+        server = tmp_path / "srv"
+        backups = tmp_path / "backups"
+        server.mkdir()
+        backups.mkdir()
+        (server / "a.txt").write_text("x")
+        bm = BackupManager("test_server")
+        with patch.object(bm, "backup_dir", backups), patch.object(bm, "server_path", server), \
+                patch("zipfile.ZipFile.write", side_effect=RuntimeError("disk gone")):
+            path, error = bm.create_backup()
+        assert path is None and "disk gone" in error
+        assert list(backups.iterdir()) == []
+
+    def test_unfinished_backup_from_a_killed_run_is_not_listed(self, tmp_path):
+        bm = BackupManager("test_server")
+        with patch.object(bm, "backup_dir", tmp_path):
+            (tmp_path / "2025-01-01_00-00-00.zip.part").write_text("truncated")
+            assert bm.list_backups() == [] and bm.get_latest_backup() is None
+
+    def test_nested_backups_folder_is_kept_but_top_level_one_is_skipped(self, tmp_path):
+        import zipfile
+        server = tmp_path / "srv"
+        backups = tmp_path / "out"
+        (server / "backups").mkdir(parents=True)
+        (server / "world" / "backups").mkdir(parents=True)
+        backups.mkdir()
+        (server / "backups" / "old.zip").write_text("x")
+        (server / "world" / "backups" / "data.dat").write_text("x")
+        bm = BackupManager("test_server")
+        with patch.object(bm, "backup_dir", backups), patch.object(bm, "server_path", server):
+            path, _ = bm.create_backup()
+        names = [n.replace("\\", "/") for n in zipfile.ZipFile(path).namelist()]
+        assert names == ["world/backups/data.dat"]
+
+    def test_retention_ignores_foreign_zip_files(self, tmp_path):
+        bm = BackupManager("test_server")
+        with patch.object(bm, "backup_dir", tmp_path):
+            (tmp_path / "my__auto.zip").touch()
+            (tmp_path / "2025-01-01_00-00-00__auto.zip").touch()
+            (tmp_path / "2025-01-02_00-00-00__auto.zip").touch()
+            bm._apply_retention(1, reason="auto")
+            assert sorted(f.name for f in tmp_path.iterdir()) == ["2025-01-02_00-00-00__auto.zip", "my__auto.zip"]
