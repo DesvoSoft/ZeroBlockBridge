@@ -842,58 +842,104 @@ def check_eula(server_name):
     with open(eula_path, "r", encoding="utf-8") as f:
         return "eula=true" in f.read()
 
+def parse_restart_time(value) -> Optional[tuple[int, int]]:
+    """(hour, minute) for an "HH:MM" string, or None when it is not a valid
+    time of day. The field is free text in the UI and hand-editable on disk."""
+    match = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(value or ""))
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+def _positive_int(value, default: int) -> int:
+    """At least 1. Zero would mean "always due": a restart loop, or a full
+    backup on every scheduler tick."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number >= 1 else default
+
+
 class Scheduler:
     # server_name -> date of last "missed window" warning (see check_due).
     _missed_warned: dict = {}
+    # server_name -> last invalid schedule already logged (see get_schedule).
+    _invalid_warned: dict = {}
+    DEFAULT_INTERVAL_HOURS = 6
 
     def __init__(self, server_name):
         self.server_name = server_name
         self.server_path = os.path.join(SERVERS_DIR, server_name)
         self.metadata_path = os.path.join(self.server_path, "metadata.json")
-        
+
     def _load_metadata(self):
         return get_server_meta(self.server_name)
-    
+
     def _make_scheduler_dict(self, enabled, interval_hours=None, restart_time=None, backup_on_restart=False):
         if not enabled:
             return None
         if restart_time:
-            return {"type": "time", "restart_time": restart_time, "last_run": None, "backup_on_restart": backup_on_restart}
-        return {"type": "interval", "interval_hours": interval_hours, "last_run": datetime.datetime.now().isoformat(), "backup_on_restart": backup_on_restart}
+            parsed = parse_restart_time(restart_time)
+            if parsed is None:
+                raise ValueError(f"Invalid restart time: {restart_time!r} (expected HH:MM)")
+            return {"type": "time", "restart_time": f"{parsed[0]:02d}:{parsed[1]:02d}", "last_run": None,
+                    "backup_on_restart": backup_on_restart}
+        return {"type": "interval", "interval_hours": _positive_int(interval_hours, self.DEFAULT_INTERVAL_HOURS),
+                "last_run": datetime.datetime.now().isoformat(), "backup_on_restart": backup_on_restart}
 
     def set_restart_schedule(self, enabled, interval_hours=None, restart_time=None, backup_on_restart=False):
+        """Raises ValueError for a restart_time that is not HH:MM."""
         scheduler = self._make_scheduler_dict(enabled, interval_hours, restart_time, backup_on_restart)
         updates = {"scheduler": scheduler} if scheduler else {"scheduler": None}
         update_server_meta(self.server_name, updates)
 
     def get_schedule(self):
-        return self._load_metadata().get("scheduler", None)
+        """The stored schedule, normalised; None when disabled or unusable."""
+        scheduler = self._load_metadata().get("scheduler", None)
+        if not isinstance(scheduler, dict):
+            return None
+        kind = scheduler.get("type")
+        if kind == "interval":
+            scheduler["interval_hours"] = _positive_int(scheduler.get("interval_hours"), self.DEFAULT_INTERVAL_HOURS)
+            return scheduler
+        if kind == "time" and parse_restart_time(scheduler.get("restart_time")):
+            return scheduler
+        if Scheduler._invalid_warned.get(self.server_name) != repr(scheduler):
+            Scheduler._invalid_warned[self.server_name] = repr(scheduler)
+            logger.warning("Scheduler [%s]: ignoring invalid restart schedule %r", self.server_name, scheduler)
+        return None
+
+    @staticmethod
+    def _last_run(scheduler) -> Optional[datetime.datetime]:
+        try:
+            return datetime.datetime.fromisoformat(scheduler.get("last_run") or "")
+        except (TypeError, ValueError):
+            return None
 
     def check_due(self):
-        data = self._load_metadata()
-        scheduler = data.get("scheduler")
+        scheduler = self.get_schedule()
         if not scheduler: return False
+        last_run = self._last_run(scheduler)
+        now = datetime.datetime.now()
         if scheduler["type"] == "interval":
-            last_run_str = scheduler.get("last_run")
-            if not last_run_str:
+            if last_run is None:
                 self.update_last_run()
                 return False
-            last_run = datetime.datetime.fromisoformat(last_run_str)
             interval = datetime.timedelta(hours=scheduler["interval_hours"])
-            if datetime.datetime.now() >= last_run + interval: return True
+            if now >= last_run + interval: return True
         elif scheduler["type"] == "time":
             restart_time_str = scheduler["restart_time"]
-            last_run_str = scheduler.get("last_run")
-            hour, minute = map(int, restart_time_str.split(":"))
-            now = datetime.datetime.now()
+            hour, minute = parse_restart_time(restart_time_str)
             target_time_today = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if last_run_str:
-                last_run = datetime.datetime.fromisoformat(last_run_str)
-                if last_run.date() == now.date():
-                    if (now - last_run).total_seconds() < 300: return False
+            if last_run and last_run.date() == now.date():
+                if (now - last_run).total_seconds() < 300: return False
             time_diff = (now - target_time_today).total_seconds()
             if 0 <= time_diff < 120: return True
-            if time_diff >= 120 and (not last_run_str or last_run.date() != now.date()):
+            if time_diff >= 120 and (last_run is None or last_run.date() != now.date()):
                 # MA-05: tick arrived after the 120s window — restart is skipped
                 # for today, leave a trace instead of failing silently (once per day)
                 # Class-level marker: Scheduler instances are recreated on every
@@ -922,12 +968,11 @@ class Scheduler:
         remaining = None
         missed = False
         if schedule["type"] == "interval":
-            last_run_str = schedule.get("last_run")
-            if last_run_str:
-                last_run = datetime.datetime.fromisoformat(last_run_str)
+            last_run = self._last_run(schedule)
+            if last_run:
                 remaining = (last_run + datetime.timedelta(hours=schedule["interval_hours"]) - now).total_seconds()
         elif schedule["type"] == "time":
-            hour, minute = map(int, schedule["restart_time"].split(":"))
+            hour, minute = parse_restart_time(schedule["restart_time"])
             remaining = (now.replace(hour=hour, minute=minute, second=0, microsecond=0) - now).total_seconds()
             # Detect missed window: target time passed but check_due() already returned False
             if remaining <= -120:
@@ -957,7 +1002,8 @@ class BackupScheduler:
 
     def _load(self) -> dict:
         meta = get_server_meta(self.server_name)
-        return meta.get("auto_backup", {})
+        data = meta.get("auto_backup", {})
+        return data if isinstance(data, dict) else {}
 
     def _save(self, data: dict) -> bool:
         return update_server_meta(self.server_name, {"auto_backup": data})
@@ -965,24 +1011,32 @@ class BackupScheduler:
     def get_config(self) -> dict:
         config = self.DEFAULTS.copy()
         config.update(self._load())
+        config["interval_hours"] = _positive_int(config.get("interval_hours"), self.DEFAULTS["interval_hours"])
+        config["retention_count"] = _positive_int(config.get("retention_count"), self.DEFAULTS["retention_count"])
         return config
 
     def set_config(self, enabled: bool, interval_hours: int = 4, retention_count: int = 10):
         data = self._load()
         data["enabled"] = enabled
         if enabled:
-            data["interval_hours"] = interval_hours
-            data["retention_count"] = retention_count
+            data["interval_hours"] = _positive_int(interval_hours, self.DEFAULTS["interval_hours"])
+            data["retention_count"] = _positive_int(retention_count, self.DEFAULTS["retention_count"])
         return self._save(data)
+
+    def _elapsed_since_last_run(self, config: dict) -> Optional[float]:
+        try:
+            last_run = datetime.datetime.fromisoformat(config.get("last_run") or "")
+        except (TypeError, ValueError):
+            return None
+        return (datetime.datetime.now() - last_run).total_seconds()
 
     def is_due(self) -> bool:
         config = self.get_config()
         if not config["enabled"]:
             return False
-        last_run = config.get("last_run")
-        if not last_run:
+        elapsed = self._elapsed_since_last_run(config)
+        if elapsed is None:
             return True
-        elapsed = (datetime.datetime.now() - datetime.datetime.fromisoformat(last_run)).total_seconds()
         return elapsed >= config["interval_hours"] * 3600
 
     def mark_run(self):
@@ -994,12 +1048,10 @@ class BackupScheduler:
         config = self.get_config()
         if not config["enabled"]:
             return None
-        last_run = config.get("last_run")
-        if not last_run:
+        elapsed = self._elapsed_since_last_run(config)
+        if elapsed is None:
             return 0.0
-        elapsed = (datetime.datetime.now() - datetime.datetime.fromisoformat(last_run)).total_seconds()
         return max(0.0, config["interval_hours"] * 3600 - elapsed)
-
 
 def get_server_ram(server_name):
     return get_server_meta(server_name).get("ram", 2048)

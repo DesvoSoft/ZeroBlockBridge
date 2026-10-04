@@ -175,16 +175,50 @@ class BackupOrchestrator:
         self.manager.events.emit(ServerEvent.CONSOLE_LINE, "[System] Auto-backup due. Starting...")
         self.manager.executor.submit(self._run_auto_backup)
 
+    _SAVE_FLUSH_TIMEOUT = 30.0
+
+    def backup_live_world(self, server_name: str, retention_count=None, reason: str = "auto"):
+        """create_backup() for a server that may be running.
+
+        A live world is zipped between `save-off` + `save-all flush` and
+        `save-on`: without that the server keeps writing region files while
+        they are being read, and the archive can hold torn chunks.
+        """
+        manager = self.manager
+        live = manager.is_running() and manager.current_server == server_name
+        if live:
+            flushed = threading.Event()
+
+            def _on_line(line):
+                if isinstance(line, str) and "Saved the game" in line:
+                    flushed.set()
+
+            manager.events.subscribe(ServerEvent.CONSOLE_LINE, _on_line)
+            try:
+                manager.send_command("save-off")
+                manager.send_command("save-all flush")
+                if not flushed.wait(self._SAVE_FLUSH_TIMEOUT):
+                    logger.warning("Backup of %s: world flush not confirmed after %.0fs", server_name,
+                                   self._SAVE_FLUSH_TIMEOUT)
+            finally:
+                manager.events.unsubscribe(ServerEvent.CONSOLE_LINE, _on_line)
+        try:
+            return BackupManager(server_name).create_backup(retention_count=retention_count, reason=reason)
+        finally:
+            if live and manager.is_running():
+                manager.send_command("save-on")
+
     def _run_auto_backup(self) -> None:
         try:
             try:
-                bm = BackupManager(self.manager.current_server)
                 config = BackupScheduler(self.manager.current_server).get_config()
                 # Tagged "auto": the user's "keep last N" then rotates only
                 # scheduled backups, never the ones they made by hand.
-                path, error = bm.create_backup(retention_count=config.get("retention_count"), reason="auto")
+                path, error = self.backup_live_world(
+                    self.manager.current_server, retention_count=config.get("retention_count"), reason="auto")
                 if path:
-                    self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[System] Auto-backup completed: {path.name}")
+                    note = f" ({error})" if error else ""
+                    self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[System] Auto-backup completed: {path.name}{note}")
                     self.manager.events.emit(ServerEvent.BACKUP_COMPLETED, {"path": str(path), "server": self.manager.current_server})
                 else:
                     self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[Error] Auto-backup failed: {error}")
@@ -253,6 +287,35 @@ class SchedulerOrchestrator:
         # day — notify the user only once per day, not every 30s.
         self._missed_notified_date = None
 
+    def _check_scheduled_restart(self) -> None:
+        service = Scheduler(self.manager.current_server)
+        status = service.get_status()
+        if not status:
+            return
+        with self.manager._restart_warnings_lock:
+            key, message = Scheduler.get_warning_message(status["remaining_seconds"], self.manager.restart_warnings_sent)
+            if key:
+                self.manager._send_system_message(message)
+                self.manager.restart_warnings_sent.add(key)
+
+        if status["is_due"]:
+            self.manager.events.emit(ServerEvent.CONSOLE_LINE, "[System] Scheduled restart due. Initiating final countdown...")
+            self.manager.events.emit(ServerEvent.REQUEST_RESTART, {"reason": "scheduled"})
+            service.update_last_run()
+            with self.manager._restart_warnings_lock:
+                self.manager.restart_warnings_sent.clear()
+        elif status.get("missed") and self._missed_notified_date != datetime.date.today():
+            self._missed_notified_date = datetime.date.today()
+            logger.warning(
+                "Scheduled restart for '%s' was missed (target passed >120s ago). "
+                "Next window: tomorrow at configured time.",
+                self.manager.current_server
+            )
+            self.manager.events.emit(ServerEvent.NOTIFICATION, {
+                "msg": "Scheduled restart was missed (system was busy). Next attempt tomorrow.",
+                "type": "warning",
+            })
+
     def _start_tick_loop(self) -> None:
         if self.manager._tick_running:
             logger.warning("Tick loop already running — skipping duplicate start.")
@@ -284,33 +347,12 @@ class SchedulerOrchestrator:
                     if now - last_sched_check >= AppConfig.SCHEDULER_CHECK_INTERVAL:
                         last_sched_check = now
                         if self.manager.server_runner and self.manager.server_runner.running and self.manager.current_server:
-                            service = Scheduler(self.manager.current_server)
-                            status = service.get_status()
-                            if status:
-                                with self.manager._restart_warnings_lock:
-                                    key, message = Scheduler.get_warning_message(status["remaining_seconds"], self.manager.restart_warnings_sent)
-                                    if key:
-                                        self.manager._send_system_message(message)
-                                        self.manager.restart_warnings_sent.add(key)
-
-                                if status["is_due"]:
-                                    self.manager.events.emit(ServerEvent.CONSOLE_LINE, "[System] Scheduled restart due. Initiating final countdown...")
-                                    self.manager.events.emit(ServerEvent.REQUEST_RESTART, {"reason": "scheduled"})
-                                    service.update_last_run()
-                                    with self.manager._restart_warnings_lock:
-                                        self.manager.restart_warnings_sent.clear()
-                                elif status.get("missed") and self._missed_notified_date != datetime.date.today():
-                                    self._missed_notified_date = datetime.date.today()
-                                    logger.warning(
-                                        "Scheduled restart for '%s' was missed (target passed >120s ago). "
-                                        "Next window: tomorrow at configured time.",
-                                        self.manager.current_server
-                                    )
-                                    self.manager.events.emit(ServerEvent.NOTIFICATION, {
-                                        "msg": "Scheduled restart was missed (system was busy). Next attempt tomorrow.",
-                                        "type": "warning",
-                                    })
-
+                            # Independent: a failing restart check must not
+                            # take the auto-backup check down with it.
+                            try:
+                                self._check_scheduled_restart()
+                            except Exception:
+                                logger.exception("ServerTickThread: scheduled-restart check failed")
                             self.manager.backup_orchestrator._check_auto_backup()
                 except Exception:
                     # A single bad tick (e.g. corrupted metadata.json) must never kill this

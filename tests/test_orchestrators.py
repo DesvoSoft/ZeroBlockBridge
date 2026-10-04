@@ -33,6 +33,7 @@ def _make_manager(**overrides):
     m._restart_warnings_lock = threading.Lock()
     m.restart_warnings_sent = set()
     m._heartbeat = None
+    m.is_running.return_value = False
     for k, v in overrides.items():
         setattr(m, k, v)
     return m
