@@ -1243,12 +1243,16 @@ class ZBBDialog(ZBBToplevel):
                 self._entry.insert(0, input_value)
             self._entry.pack(fill="x", pady=(0, 16))
 
-        buttons, btn_ok, _ = dialog_buttons(
+        buttons, btn_ok, btn_cancel = dialog_buttons(
             frame, confirm_text, self._confirm, cancel_text or None, self._cancel, danger=danger,
         )
         buttons.pack(fill="x")
 
-        self.bind("<Return>", lambda e: self._confirm())
+        # A destructive confirmation needs a deliberate click: Enter (often a
+        # leftover keystroke from the previous field) must not delete things.
+        destructive = danger and btn_cancel is not None
+        if not destructive:
+            self.bind("<Return>", lambda e: self._confirm())
         self.bind("<Escape>", lambda e: self._cancel())
 
         apply_rounded_corners(self)
@@ -1271,6 +1275,8 @@ class ZBBDialog(ZBBToplevel):
         if self._entry is not None:
             self._entry.focus_set()
             self._entry.select_range(0, "end")
+        elif destructive:
+            btn_cancel.focus_set()
         else:
             btn_ok.focus_set()
 

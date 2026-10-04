@@ -555,18 +555,28 @@ class ServerWizard(ZBBToplevel):
             def render_ui():
                 if seq != self._version_render_seq or not self.winfo_exists():
                     return
-                for widget in self.scroll_versions.winfo_children():
-                    widget.destroy()
 
                 if not filtered:
+                    for widget in self.scroll_versions.winfo_children():
+                        widget.destroy()
                     ctk.CTkLabel(self.scroll_versions, text="No versions found.",
                                   text_color=AppConfig.COLOR_TEXT_GRAY).pack(pady=20)
                     return
 
+                # Up to 100 radio buttons: built inside a holder that is not
+                # on screen yet (the "Loading" line stays up meanwhile), laid
+                # out, then swapped in. Packing them straight into the visible
+                # list drew them one after another.
+                holder = ctk.CTkFrame(self.scroll_versions, fg_color="transparent")
                 for v in filtered[:100]:
-                    rb = ctk.CTkRadioButton(self.scroll_versions, text=v, variable=self.version_var,
+                    rb = ctk.CTkRadioButton(holder, text=v, variable=self.version_var,
                                              value=v, command=self._update_java_check)
                     rb.pack(anchor="w", padx=10, pady=5)
+                for widget in self.scroll_versions.winfo_children():
+                    if widget is not holder:
+                        widget.destroy()
+                holder.pack(fill="x")
+                self.scroll_versions.update_idletasks()
 
                 # Reset version selection when engine changes — each engine has its own list
                 if self.wizard_data.get("_last_engine") != engine:

@@ -203,6 +203,9 @@ class ModrinthBrowser(ctk.CTkFrame):
 
         # Defer popular mods load until the tab is first shown
         self._popular_loaded = False
+        # Bumped by every search; a response whose number is stale (the user
+        # searched again or switched server meanwhile) is dropped.
+        self._search_seq = 0
         self.bind("<Visibility>", self._on_first_shown)
 
     # ------------------------------------------------------------------
@@ -736,31 +739,38 @@ class ModrinthBrowser(ctk.CTkFrame):
         self._show_loading("Loading mods")
         offset = self._current_page * _PAGE_SIZE
         sort = self._search_sort
+        self._search_seq += 1
+        seq = self._search_seq
+        # Read on the Tk thread: the worker must see this search's values.
+        query, mc_version = self._search_query, self._search_mc_version
+        loader, project_type = self._search_loader, self._search_project_type
 
         def _search():
             try:
                 results = self.client.search(
-                    self._search_query,
-                    mc_version=self._search_mc_version,
-                    loader=self._search_loader,
-                    project_type=self._search_project_type,
+                    query,
+                    mc_version=mc_version,
+                    loader=loader,
+                    project_type=project_type,
                     limit=_PAGE_SIZE,
                     offset=offset,
                     index=sort,
                 )
                 hits = results.get("hits", [])
                 total = results.get("total_hits", len(hits))
-                self.after(0, lambda: self._on_search_done(hits, total))
+                self.after(0, lambda: self._on_search_done(hits, total, seq))
             except ModrinthException as exc:
                 logger.error("Modrinth search failed: %s", exc)
                 msg = f"Search failed:\n{exc}"
-                self.after(0, lambda m=msg: self._show_placeholder(m))
+                self.after(0, lambda m=msg: seq == self._search_seq and self._show_placeholder(m))
             finally:
                 self.after(0, lambda: self.btn_search.configure(state="normal"))
 
         threading.Thread(target=_search, daemon=True).start()
 
-    def _on_search_done(self, hits: list, total: int):
+    def _on_search_done(self, hits: list, total: int, seq: int = None):
+        if seq is not None and seq != self._search_seq:
+            return
         self._current_hits = hits
         self._search_total = total
         self._total_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
@@ -855,6 +865,8 @@ class ModrinthBrowser(ctk.CTkFrame):
         self._search_loader = loader
         self._search_sort = "downloads"
         self._current_page = 0
+        self._search_seq += 1
+        seq = self._search_seq
 
         def _do_load():
             try:
@@ -864,10 +876,10 @@ class ModrinthBrowser(ctk.CTkFrame):
                 )
                 hits = results.get("hits", [])
                 total = results.get("total_hits", len(hits))
-                self.after(0, lambda: self._on_search_done(hits, total))
+                self.after(0, lambda: self._on_search_done(hits, total, seq))
             except Exception as exc:
                 logger.error("Failed to load popular mods: %s", exc)
-                self.after(0, self._show_retry_ui)
+                self.after(0, lambda: seq == self._search_seq and self._show_retry_ui())
 
         threading.Thread(target=_do_load, daemon=True).start()
 
