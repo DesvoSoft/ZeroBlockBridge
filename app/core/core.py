@@ -112,6 +112,10 @@ class ZBBManager:
         # the UI uses it from worker threads.
         from app.core.players import PlayerOrchestrator
         self.players = PlayerOrchestrator(self)
+        # Console commands on a timer (announcements, save-all); ticked by
+        # the scheduler loop while the server runs.
+        from app.core.scheduled_commands import ScheduledCommandRunner
+        self.scheduled_commands = ScheduledCommandRunner(self)
 
     def _init_discord_webhook(self) -> None:
         from app.services.settings_manager import SettingsManager
@@ -408,6 +412,20 @@ class ZBBManager:
     def restore_backup(self, server_name: str, backup_path: str) -> bool:
         """Blocking -- call from a worker thread, never the Tk main loop."""
         return self.backup_orchestrator.restore_backup(server_name, backup_path)
+
+    def get_scheduled_commands(self, server_name: str) -> list:
+        from app.core.scheduled_commands import load_tasks
+        return load_tasks(server_name)
+
+    def set_scheduled_commands(self, server_name: str, tasks: list) -> tuple[bool, Optional[str]]:
+        """Replace a server's scheduled commands. (False, reason) when a task
+        is not valid; nothing is saved then."""
+        from app.core.scheduled_commands import ScheduledCommandError, save_tasks
+        try:
+            save_tasks(server_name, tasks)
+        except ScheduledCommandError as e:
+            return False, str(e)
+        return True, None
 
     def delete_backup(self, server_name: str, backup_path: str) -> tuple[bool, Optional[str]]:
         return self.backup_orchestrator.delete_backup(server_name, backup_path)
@@ -706,6 +724,7 @@ class ZBBManager:
         # 1. Signal the tick loop to exit (non-blocking flag flip)
         self._shutting_down.set()
         self._tick_running = False
+        self.scheduled_commands.stop()
         if self._discord_webhook:
             self._discord_webhook.stop()
 

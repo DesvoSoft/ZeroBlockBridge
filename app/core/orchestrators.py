@@ -388,6 +388,10 @@ class SchedulerOrchestrator:
                                 self._check_scheduled_restart()
                             except Exception:
                                 logger.exception("ServerTickThread: scheduled-restart check failed")
+                            try:
+                                self.manager.scheduled_commands.tick()
+                            except Exception:
+                                logger.exception("ServerTickThread: scheduled-commands check failed")
                             self.manager.backup_orchestrator._check_auto_backup()
                 except Exception:
                     # A single bad tick (e.g. corrupted metadata.json) must never kill this
