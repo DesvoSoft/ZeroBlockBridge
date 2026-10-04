@@ -978,7 +978,9 @@ class ServerListItem(ctk.CTkFrame):
         from app.core.logic import get_server_meta
         meta = get_server_meta(server_name) or {}
         engine = str(meta.get("type") or "vanilla").title()
-        return f"{engine} {meta.get('version', '')}".strip()
+        version = str(meta.get("version") or "").strip()
+        # "Fabric 26.2" read as a Fabric version: name the game.
+        return f"{engine} · Minecraft {version}" if version else engine
 
     def set_status(self, status: str):
         led = self._LED_COLORS.get(status)

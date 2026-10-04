@@ -359,7 +359,7 @@ class MCTunnelApp(ctk.CTk):
         ToolTip(self.btn_players, "Players online")
 
         badge_server_info = ctk.CTkFrame(
-            self.status_hero_row, fg_color="transparent", width=110, height=36
+            self.status_hero_row, fg_color="transparent", width=170, height=36
         )
         badge_server_info.pack(side="right", padx=(5, 5))
         badge_server_info.pack_propagate(False)
@@ -368,6 +368,7 @@ class MCTunnelApp(ctk.CTk):
             font=AppConfig.FONT_BODY_SMALL, anchor="e"
         )
         self.lbl_server_info.pack(fill="both", expand=True)
+        self._server_info_tooltip = ToolTip(self.lbl_server_info, "")
 
         # Live memory readout while the server runs (empty otherwise).
         self.lbl_ram = ctk.CTkLabel(self.status_hero_row, text="", font=AppConfig.FONT_BODY_SMALL,
@@ -558,6 +559,7 @@ class MCTunnelApp(ctk.CTk):
             create_snapshot=self.zbb_manager.create_pre_update_snapshot,
             is_server_running=self._viewing_running_server,
             on_installed_count=lambda n: self._refresh_tab_labels(installed=n),
+            get_join_address=lambda: getattr(self, "_last_full_ip", None),
         )
         self.modrinth_browser.pack(fill="both", expand=True)
         self.modrinth_browser.refresh_server_context()
@@ -924,7 +926,14 @@ class MCTunnelApp(ctk.CTk):
         meta = logic.get_server_meta(server_name)
         server_type = str((meta or {}).get("type") or "Vanilla").title()
         mc_version = (meta or {}).get("version", "")
-        self.lbl_server_info.configure(text=f"{server_type} {mc_version}".strip(), text_color=AppConfig.COLOR_TEXT_PRIMARY)
+        self.lbl_server_info.configure(
+            text=f"Minecraft {mc_version} · {server_type}" if mc_version else server_type,
+            text_color=AppConfig.COLOR_TEXT_PRIMARY)
+        modded = server_type.lower() in ("fabric", "forge")
+        self._server_info_tooltip.text = (
+            f"Players join with Minecraft {mc_version}"
+            + (f" and {server_type}, plus this server's mods (Mods tab → For Players)." if modded else ".")
+        ) if mc_version else ""
         try:
             self._max_players = int(load_server_properties(server_name).get("max-players", 20))
         except (TypeError, ValueError):
