@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from typing import Callable
 from app.core.app_config import AppConfig
 from app.core.constants import SERVERS_DIR
@@ -627,6 +628,7 @@ class ConsoleWidget(ctk.CTkTextbox):
     FILTERS = (("All", None), ("Errors", "errors"), ("Warnings", "warnings"),
                ("Security", "security"), ("Players", "players"), ("Server", "server"))
     FILTER_HINT = "Show only lines in this category (join/leave, errors, etc.)"
+    _FLUSH_MS = 40
 
     def __init__(self, master, max_lines=1000, **kwargs):
         super().__init__(master, **kwargs)
@@ -639,7 +641,10 @@ class ConsoleWidget(ctk.CTkTextbox):
             wrap="word"
         )
         self.max_lines = max_lines
-        self._buffer = []
+        # Lines queued by log() (any thread) until the next batched flush.
+        self._pending = deque(maxlen=max_lines)
+        self._pending_lock = threading.Lock()
+        self._flush_scheduled = False
         self._is_paused = False
         self._active_filter = None
 
@@ -710,54 +715,67 @@ class ConsoleWidget(ctk.CTkTextbox):
     def _on_map(self, event):
         if event.widget == self.winfo_toplevel():
             self._is_paused = False
-            self._flush_buffer()
+            self._flush_pending()
 
-    def _flush_buffer(self):
-        if not self._buffer: return
-        self.configure(state="normal")
-        
-        # Batch insert up to the last 100 lines to avoid UI freeze if huge backlog
-        lines_to_render = self._buffer[-100:]
-        for line in lines_to_render:
-            tag = self._line_tag(line)
-            self.insert("end", "> " + line + "\n", tag if tag else ())
-        self._buffer.clear()
-        
-        self._enforce_limit()
-        self.see("end")
-        self.configure(state="disabled")
-
-    def _enforce_limit(self):
+    def _enforce_limit(self) -> bool:
+        """Trim to max_lines; True when lines were dropped from the top."""
         lines = int(self.index("end-1c").split(".")[0])
-        if lines > self.max_lines:
-            # Delete from line 1.0 to (lines - max_lines + 1).0
-            delete_to = float(lines - self.max_lines + 1)
-            self.delete("1.0", str(delete_to))
+        if lines <= self.max_lines:
+            return False
+        self.delete("1.0", f"{lines - self.max_lines + 1}.0")
+        return True
 
     def log(self, message):
-        # Callable from worker threads: marshal to the Tk main loop first
-        if threading.current_thread() is not threading.main_thread():
-            try:
-                self.after(0, lambda: self.log(message))
-            except Exception as e:
-                logger.debug("Console log dropped (widget gone): %s", e)
-            return
+        """Queue a line; callable from any thread.
 
-        if self._is_paused:
-            self._buffer.append(message)
-            # Cap the memory buffer as well
-            if len(self._buffer) > self.max_lines:
-                self._buffer = self._buffer[-self.max_lines:]
-            return
+        Lines are rendered in batches (one insert per _FLUSH_MS) instead of
+        one Tk round trip each: a server dumping thousands of lines at boot
+        used to be throttled to the widget's ~400 lines/s, with its reader
+        thread blocked on the UI the whole time.
+        """
+        with self._pending_lock:
+            self._pending.append(message)
+            if self._flush_scheduled:
+                return
+            self._flush_scheduled = True
+        try:
+            self.after(self._FLUSH_MS, self._flush_pending)
+        except (RuntimeError, tk.TclError) as e:
+            self._flush_scheduled = False
+            logger.debug("Console flush not scheduled (widget gone): %s", e)
 
+    def _flush_pending(self):
+        with self._pending_lock:
+            self._flush_scheduled = False
+            if self._is_paused or not self._pending:
+                # Minimised: lines stay queued (bounded by the deque) and are
+                # rendered in one go when the window is mapped again.
+                return
+            lines = list(self._pending)
+            self._pending.clear()
+        if not self.winfo_exists():
+            return
+        # Follow the tail only when the user is already there, so scrolling
+        # up to read is not yanked back down by every new line.
+        at_bottom = self.yview()[1] >= 0.999
+        chunks = []
+        for line in lines:
+            chunks.extend((f"> {line}\n", self._line_tag(line)))
         self.configure(state="normal")
-        tag = self._line_tag(message)
-        self.insert("end", "> " + message + "\n", tag if tag else ())
-        self._enforce_limit()
-        self.see("end")
+        self._textbox.insert("end", *chunks)
+        trimmed = self._enforce_limit()
         self.configure(state="disabled")
-
+        if at_bottom:
+            self.see("end")
+        if trimmed and getattr(self, "_last_pattern", ""):
+            # Match positions moved with the trimmed lines.
+            self._tag_search_matches(self._last_pattern)
     def highlight(self, pattern):
+        self._tag_search_matches(pattern)
+        if self._search_matches:
+            self.jump_to_next_match()
+
+    def _tag_search_matches(self, pattern):
         self.tag_remove("search_hit", "1.0", "end")
         self.tag_remove("search_hit_current", "1.0", "end")
         self._search_matches = []
@@ -777,8 +795,6 @@ class ConsoleWidget(ctk.CTkTextbox):
             self.tag_add("search_hit", pos, end)
             self._search_matches.append(pos)
             start = end
-        if self._search_matches:
-            self.jump_to_next_match()
 
     def jump_to_next_match(self):
         matches = getattr(self, "_search_matches", [])

@@ -970,8 +970,9 @@ class MCTunnelApp(ctk.CTk):
         ServerPropertiesEditor(self, self.viewed_server, logic, self.zbb_manager)
 
     def update_console(self, text):
+        # log() is thread-safe and batches: no per-line hop to the Tk thread.
         if isinstance(text, str):
-            self.after(0, lambda: self.server_console.log(text))
+            self.server_console.log(text)
 
     def _handle_notification(self, data):
         if data and isinstance(data, dict):
@@ -998,7 +999,7 @@ class MCTunnelApp(ctk.CTk):
             })
 
     def update_tunnel_console(self, text):
-        self.after(0, lambda: self.tunnel_console.log(text))
+        self.tunnel_console.log(text)
 
     def start_server_action(self):
         if self.zbb_manager.is_busy():
