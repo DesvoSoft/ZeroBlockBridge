@@ -13,6 +13,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 - **Performance tab** — memory, players online and lag warnings of the running server over the last 15 minutes, hour, 6 hours or the whole session, next to the Mods tab. Works on every server type; nothing is sent to the server.
 - **spark integration** — on servers that run spark (bundled with Paper and Purpur 1.21+, a mod on Fabric/Forge) the Performance tab also charts real TPS and shows tick time, and offers **Health report** and a **profiler** whose report link opens from the tab. ZBB's once-a-minute `spark tps` poll is kept out of the console panel.
+- **Mods for Players** — the Mods tab's **For Players** button lists which of the server's mods a player's game also needs (including the libraries those depend on), which are optional and which are server-only, and saves the chosen ones as a zip with install notes to send to players. A modded server rejects clients that lack its content mods without saying which jars are missing.
+- The Minecraft version is spelled out ("Minecraft 26.2 · Fabric") in the header, the server list and the Mods tab, with a tooltip saying what players need to join.
 - **Scheduled commands** — console commands on a timer (every N minutes or daily at a time), per server, in Properties → Automation: announcements, `save-all`, anything you would type yourself. They pass the same safety check as typed commands.
 - **Backup copy** — Settings → Storage can copy every new backup to a second folder (another drive, a USB disk, or a OneDrive / Google Drive / Dropbox folder) with its own "copies to keep".
 - Stop is available from the moment Start is clicked and cancels a launch that is still resolving Java.
