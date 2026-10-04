@@ -8,6 +8,7 @@ from typing import Optional
 from app.core.server_events import ServerEvent
 from app.core.logic import Scheduler, BackupScheduler, get_server_meta, invalidate_meta_cache
 from app.services.backup_manager import BackupManager
+from app.services.backup_mirror import mirror_backup, mirror_settings
 from app.core.app_config import AppConfig
 from app.core.constants import check_disk_space, SERVERS_DIR, ServerState
 from app.services.scaffolder import pre_boot_scaffold
@@ -207,10 +208,30 @@ class BackupOrchestrator:
             finally:
                 manager.events.unsubscribe(ServerEvent.CONSOLE_LINE, _on_line)
         try:
-            return BackupManager(server_name).create_backup(retention_count=retention_count, reason=reason)
+            path, error = BackupManager(server_name).create_backup(retention_count=retention_count, reason=reason)
         finally:
             if live and manager.is_running():
                 manager.send_command("save-on")
+        # After save-on: copying to another drive can take a while.
+        if path:
+            self._mirror(path, server_name)
+        return path, error
+
+    def _mirror(self, backup_path, server_name: str) -> None:
+        """Copy a finished backup to the user's second folder, if one is set.
+        A failure here never fails the backup itself: it is still on disk."""
+        mirror_dir, keep = mirror_settings()
+        if mirror_dir is None:
+            return
+        try:
+            copy = mirror_backup(backup_path, server_name, mirror_dir, keep)
+        except OSError as e:
+            logger.warning("Backup copy to %s failed: %s", mirror_dir, e)
+            self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[Warning] Backup copy to {mirror_dir} failed: {e}")
+            self.manager.events.emit(ServerEvent.NOTIFICATION, {
+                "msg": f"The backup was created, but copying it to {mirror_dir} failed: {e}", "type": "warning"})
+            return
+        self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[System] Backup copied to {copy.parent}")
 
     def _run_auto_backup(self) -> None:
         try:
