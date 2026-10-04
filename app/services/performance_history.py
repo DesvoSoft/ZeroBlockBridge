@@ -19,6 +19,8 @@ from app.core.server_events import ServerEvent
 
 SAMPLE_CAPACITY = 2880
 LAG_CAPACITY = 500
+# spark is polled once a minute: 24 hours.
+TPS_CAPACITY = 1440
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,9 @@ class PerformanceHistory:
         self._server: Optional[str] = None
         self._samples: deque = deque(maxlen=SAMPLE_CAPACITY)
         self._lag_spikes: deque = deque(maxlen=LAG_CAPACITY)
+        # SparkSample objects (TPS / tick duration / CPU), only when the
+        # server runs spark; see services/spark_monitor.
+        self._tps: deque = deque(maxlen=TPS_CAPACITY)
         event_bus.subscribe(ServerEvent.READY, self._on_ready)
         event_bus.subscribe(ServerEvent.LAG_SPIKE, self._on_lag_spike)
 
@@ -56,6 +61,7 @@ class PerformanceHistory:
             self._server = server
             self._samples.clear()
             self._lag_spikes.clear()
+            self._tps.clear()
 
     def _on_ready(self, _data=None) -> None:
         self.sample()
@@ -64,6 +70,11 @@ class PerformanceHistory:
         with self._lock:
             self._switch_server_locked(self._get_server_name())
             self._lag_spikes.append(self._clock())
+
+    def record_tps(self, spark_sample) -> None:
+        with self._lock:
+            self._switch_server_locked(self._get_server_name())
+            self._tps.append(spark_sample)
 
     def sample(self) -> Optional[Sample]:
         """Record one sample of the running server. None when it is not
@@ -78,16 +89,18 @@ class PerformanceHistory:
         return sample
 
     def snapshot(self, window: Optional[datetime.timedelta] = None) -> dict:
-        """{"server", "samples", "lag_spikes"} limited to the last `window`."""
+        """{"server", "samples", "lag_spikes", "tps"} limited to the last `window`."""
         with self._lock:
             samples = list(self._samples)
             lag_spikes = list(self._lag_spikes)
+            tps = list(self._tps)
             server = self._server
         if window is not None:
             since = self._clock() - window
             samples = [s for s in samples if s.time >= since]
             lag_spikes = [t for t in lag_spikes if t >= since]
-        return {"server": server, "samples": samples, "lag_spikes": lag_spikes}
+            tps = [s for s in tps if s.time >= since]
+        return {"server": server, "samples": samples, "lag_spikes": lag_spikes, "tps": tps}
 
 
 def summarize(samples: list) -> dict:

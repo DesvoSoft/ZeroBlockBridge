@@ -1017,7 +1017,8 @@ class MCTunnelApp(ctk.CTk):
 
     def update_console(self, text):
         # log() is thread-safe and batches: no per-line hop to the Tk thread.
-        if isinstance(text, str):
+        # ZBB's own once-a-minute `spark tps` exchange stays out of the panel.
+        if isinstance(text, str) and not self.zbb_manager.spark.is_poll_noise(text):
             self.server_console.log(text)
 
     def _handle_notification(self, data):

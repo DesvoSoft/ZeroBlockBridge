@@ -22,6 +22,7 @@ PLAYER_LIST_REPLY_RE = re.compile(r"There are \d+\D.*players online")
 # system notices). They are not output of the server process: counting them
 # as such let the probe's own "> list" echo reset the silence timer.
 _MAIN_THREAD_TAG = "[Server thread/"
+_SPARK_MARKER = "[\u26a1]"
 _OWN_LINE_PREFIXES = ("> ", "[Watchdog]", "[System]", "[ZBBManager]", "[Security]", "[Error]",
                       "[Warning]", "[UI]", "[ModInstall]")
 
@@ -61,7 +62,10 @@ class HeartbeatMonitor:
         self._events.unsubscribe(ServerEvent.CONSOLE_LINE, self.observe_line)
 
     def observe_line(self, line: str) -> None:
-        if not isinstance(line, str) or line.startswith(_OWN_LINE_PREFIXES):
+        if not isinstance(line, str) or line.startswith(_OWN_LINE_PREFIXES) or _SPARK_MARKER in line:
+            # spark answers ZBB's once-a-minute poll from its own worker
+            # thread, hung server or not: counting those lines as output
+            # would keep the silence timer from ever reaching a probe.
             return
         with self._lock:
             if not self._running: return

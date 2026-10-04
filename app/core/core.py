@@ -121,6 +121,9 @@ class ZBBManager:
         from app.services.performance_history import PerformanceHistory
         self.performance = PerformanceHistory(
             self.events, lambda: self.current_server, self.server_memory_usage, self._online_player_count)
+        # Real TPS / tick duration / CPU when the server runs spark.
+        from app.services.spark_monitor import SparkMonitor
+        self.spark = SparkMonitor(self, get_server_meta, self.performance.record_tps)
 
     def _init_discord_webhook(self) -> None:
         from app.services.settings_manager import SettingsManager
@@ -735,6 +738,7 @@ class ZBBManager:
         self._tick_running = False
         self.scheduled_commands.stop()
         self.performance.stop()
+        self.spark.stop()
         if self._discord_webhook:
             self._discord_webhook.stop()
 

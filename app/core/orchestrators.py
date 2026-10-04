@@ -429,6 +429,7 @@ class SchedulerOrchestrator:
                                 logger.exception("ServerTickThread: scheduled-commands check failed")
                             try:
                                 self.manager.performance.sample()
+                                self.manager.spark.tick()
                                 self.manager._player_history.checkpoint()
                             except Exception:
                                 logger.exception("ServerTickThread: performance sample failed")
