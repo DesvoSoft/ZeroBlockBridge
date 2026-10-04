@@ -77,10 +77,17 @@ class Watchdog:
         # retry_count above, same cross-thread hazard.
         self._zombie_kill_pending = False
         self._zombie_lock = threading.Lock()
+        self._zombie_exhausted_reported = False
 
     @property
     def is_retry_exhausted(self) -> bool:
         return self.retry_count >= self.max_retries
+
+    @property
+    def restart_pending(self) -> bool:
+        """An auto-restart is waiting out its backoff or relaunching."""
+        thread = self._restart_thread
+        return self._listening and thread is not None and thread.is_alive()
 
     def _reset_retry_if_stable(self):
         if self._stable_since and (time.time() - self._stable_since) >= self._stability_window:
@@ -103,11 +110,14 @@ class Watchdog:
 
     def _on_ready(self, data=None):
         self._stable_since = time.time()
-        self._reset_retry_if_stable()
+        self._zombie_exhausted_reported = False
 
     def _on_stopped(self, data=None):
         if not self._listening:
             return
+        # Evaluated when the run ends: at READY the uptime is always zero.
+        self._reset_retry_if_stable()
+        self._stable_since = 0.0
         with self._zombie_lock:
             was_pending = self._zombie_kill_pending
             self._zombie_kill_pending = False
@@ -148,6 +158,18 @@ class Watchdog:
         if not self._listening:
             return
         silence = (data or {}).get("silence_seconds", 0)
+        self._reset_retry_if_stable()
+        if self.is_retry_exhausted:
+            # The heartbeat keeps probing a hung process we will not restart:
+            # report it once, not as a new crash every probe cycle.
+            if not self._zombie_exhausted_reported:
+                self._zombie_exhausted_reported = True
+                self._events.emit(
+                    ServerEvent.CONSOLE_LINE,
+                    f"[Watchdog] Server unresponsive (silent {silence:.0f}s) and max retries "
+                    f"({self.max_retries}) reached. Stop it manually.")
+                logger.warning("Watchdog: zombie detected with retries exhausted")
+            return
         next_retry = min(self.retry_count + 1, self.max_retries)
         self._events.emit(ServerEvent.CONSOLE_LINE, f"[Watchdog] Zombie server detected (silent {silence:.0f}s). Restarting...")
         self._events.emit(ServerEvent.CRASHED, _make_crash_payload(

@@ -175,9 +175,45 @@ class TestWatchdogRetryLogic:
         w, runner, emitter = self._make_watchdog()
         w.retry_count = 2
         w._stable_since = 0
-        import time
         w._on_ready(None)
         assert w._stable_since > 0
+
+    def test_crash_after_stable_run_refills_retries(self):
+        import time
+        w, runner, emitter = self._make_watchdog()
+        w.retry_count = 3
+        w._on_ready(None)
+        w._stable_since = time.time() - 601
+        w._on_stopped({"exit_code": 1, "uptime": 700, "stderr": ""})
+        # Budget refilled, then this crash consumed one retry.
+        assert w.retry_count == 1
+
+    def test_crash_before_stability_window_keeps_count(self):
+        w, runner, emitter = self._make_watchdog()
+        w.retry_count = 2
+        w._on_ready(None)
+        w._on_stopped({"exit_code": 1, "uptime": 30, "stderr": ""})
+        assert w.retry_count == 3
+
+    def test_boot_crash_does_not_reuse_previous_run_uptime(self):
+        import time
+        w, runner, emitter = self._make_watchdog()
+        w._on_ready(None)
+        w._stable_since = time.time() - 601
+        w._on_stopped({"exit_code": 1, "uptime": 700, "stderr": ""})
+        # Next launch dies before READY: the old READY stamp must not count.
+        w._on_stopped({"exit_code": 1, "uptime": 2, "stderr": ""})
+        assert w.retry_count == 2
+
+    def test_exhausted_zombie_reported_once(self):
+        w, runner, emitter = self._make_watchdog(max_retries=2)
+        w.retry_count = 2
+        crashes = []
+        emitter.subscribe(ServerEvent.CRASHED, crashes.append)
+        w._on_zombie({"silence_seconds": 315})
+        w._on_zombie({"silence_seconds": 315})
+        assert crashes == []
+        assert sum("max retries" in line for line in self.log) == 1
 
     def test_zombie_restart(self):
         w, runner, emitter = self._make_watchdog()
