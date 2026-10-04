@@ -179,3 +179,28 @@ class TestDescribeBlocked:
 
     def test_empty_command(self):
         assert describe_blocked("", BlockedReason.EMPTY) == "Blocked: empty command"
+
+
+class TestSanitizerControlCharacters:
+    def test_carriage_return_is_blocked(self):
+        safe, reason = is_safe_command("say hi\rstop")
+        assert not safe and reason == BlockedReason.INJECTION_PATTERN
+
+    def test_other_line_breaks_and_escapes_are_blocked(self):
+        for ch in ("\n", "\x0b", "\x1b", "\x85", " ", " ", "\x00", "\t"):
+            assert not is_safe_command(f"say a{ch}stop")[0], repr(ch)
+
+    def test_leading_newline_is_not_stripped_away(self):
+        assert not is_safe_command("\nstop")[0]
+
+
+class TestSanitizerMinecraftSyntax:
+    def test_tellraw_json(self):
+        assert is_safe_command('tellraw @a {"text":"hi","color":"red"}')[0]
+
+    def test_relative_coordinates(self):
+        assert is_safe_command("forceload add ~ ~")[0]
+        assert is_safe_command("setworldspawn ~ ~ ~")[0]
+
+    def test_unknown_plugin_command_with_selector_arguments(self):
+        assert is_safe_command("lp user @a[distance=..5] permission set x.y true")[0]

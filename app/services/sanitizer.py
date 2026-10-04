@@ -27,7 +27,9 @@ INJECTION_PATTERNS = [
     re.compile(r'\|{2,}'),
     re.compile(r'>{2,}'),
     re.compile(r'<{2,}'),
-    re.compile(r'\n'),
+    # Any control character or Unicode line break: the console reads commands
+    # line by line, so "say hi\rstop" would run a second command.
+    re.compile(r'[\x00-\x1f\x7f\x85  ]'),
 ]
 
 ALLOWLISTED_COMMANDS = {
@@ -56,6 +58,9 @@ ALLOWLISTED_COMMANDS = {
     "team", "teammsg", "title", "trigger",
     "warden_spawn_tracker", "worldborder",
     "xp",
+    "tellraw", "forceload", "setworldspawn", "place", "fillbiome",
+    "banlist", "locate", "tick", "random", "rotate", "transfer",
+    "debug", "perf",
 }
 
 
@@ -64,8 +69,10 @@ def is_safe_command(command: str) -> tuple[bool, Optional[BlockedReason]]:
 
     Returns (is_safe, reason). If safe, reason is None.
     """
-    stripped = command.lstrip()
-    if not stripped:
+    # Spaces only: stripping "\r" or "\n" here would hide them from the
+    # control-character check below.
+    stripped = command.lstrip(" ")
+    if not stripped.strip():
         return False, BlockedReason.EMPTY
     if stripped.startswith("/"):
         stripped = stripped[1:]
@@ -97,5 +104,9 @@ def describe_blocked(command: str, reason: BlockedReason, max_len: int = 40) -> 
 
 def _looks_like_minecraft_command(text: str) -> bool:
     """Weak check: unknown commands are allowed if they look safe."""
-    allowed_re = re.compile(r'^[a-zA-Z0-9_ ./@\-\"\'=:+,!?]+$')
-    return bool(allowed_re.match(text))
+    return bool(_PLAIN_COMMAND_RE.match(text))
+
+
+# Plugin/mod commands outside the allowlist: letters, digits and the
+# punctuation Minecraft arguments use (selectors, relative coords, NBT/JSON).
+_PLAIN_COMMAND_RE = re.compile(r'^[a-zA-Z0-9_ ./@\-\"\'=:+,!?~^\[\]{}#%*]+$')
