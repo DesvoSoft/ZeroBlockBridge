@@ -116,6 +116,11 @@ class ZBBManager:
         # the scheduler loop while the server runs.
         from app.core.scheduled_commands import ScheduledCommandRunner
         self.scheduled_commands = ScheduledCommandRunner(self)
+        # Memory / players / lag warnings over time, sampled by the scheduler
+        # loop; shown in the Performance dialog.
+        from app.services.performance_history import PerformanceHistory
+        self.performance = PerformanceHistory(
+            self.events, lambda: self.current_server, self.server_memory_usage, self._online_player_count)
 
     def _init_discord_webhook(self) -> None:
         from app.services.settings_manager import SettingsManager
@@ -412,6 +417,10 @@ class ZBBManager:
     def restore_backup(self, server_name: str, backup_path: str) -> bool:
         """Blocking -- call from a worker thread, never the Tk main loop."""
         return self.backup_orchestrator.restore_backup(server_name, backup_path)
+
+    def _online_player_count(self) -> int:
+        runner = self.server_runner
+        return runner.player_count if runner is not None and runner.running else 0
 
     def get_scheduled_commands(self, server_name: str) -> list:
         from app.core.scheduled_commands import load_tasks
@@ -725,6 +734,7 @@ class ZBBManager:
         self._shutting_down.set()
         self._tick_running = False
         self.scheduled_commands.stop()
+        self.performance.stop()
         if self._discord_webhook:
             self._discord_webhook.stop()
 
