@@ -192,6 +192,100 @@ def property_label(key: str) -> str:
     return label[0].upper() + label[1:]
 
 
+class ScheduledCommandDialog(ZBBToplevel):
+    """Add a scheduled console command. `task` holds the validated task after
+    the dialog closes, or None when it was cancelled."""
+
+    _MODES = ("Every N minutes", "Daily at a time")
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.task = None
+        self.title("Scheduled Command")
+        self.resizable(False, False)
+        self.configure(fg_color=(AppConfig.COLOR_BG_CARD_LIGHT, AppConfig.COLOR_BG_CARD_DARK))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        frame = ctk.CTkFrame(self, fg_color="transparent")
+        frame.pack(padx=25, pady=20, fill="both", expand=True)
+        header, _, _ = dialog_header(frame, "Scheduled Command", "Sent to the console while the server runs")
+        header.pack(fill="x", pady=(0, 12))
+
+        ctk.CTkLabel(frame, text="Command", font=AppConfig.FONT_LABEL, anchor="w").pack(fill="x")
+        self.entry_command = ctk.CTkEntry(frame, width=380, height=32, corner_radius=AppConfig.RADIUS_BTN,
+                                          placeholder_text="say Server restarts at 03:00")
+        self.entry_command.pack(fill="x", pady=(2, 12))
+
+        ctk.CTkLabel(frame, text="When", font=AppConfig.FONT_LABEL, anchor="w").pack(fill="x")
+        when = ctk.CTkFrame(frame, fg_color="transparent")
+        when.pack(fill="x", pady=(2, 4))
+        self.var_mode = ctk.StringVar(value=self._MODES[0])
+        ctk.CTkOptionMenu(when, values=list(self._MODES), variable=self.var_mode, command=self._on_mode,
+                          height=32, width=190).pack(side="left")
+        self.entry_value = ctk.CTkEntry(when, width=110, height=32, corner_radius=AppConfig.RADIUS_BTN)
+        self.entry_value.pack(side="left", padx=(8, 0))
+        self.lbl_unit = ctk.CTkLabel(when, text="", font=AppConfig.FONT_BODY_SMALL,
+                                     text_color=AppConfig.COLOR_TEXT_GRAY)
+        self.lbl_unit.pack(side="left", padx=(8, 0))
+
+        self.lbl_error = ctk.CTkLabel(frame, text="", anchor="w", justify="left", wraplength=380, height=18,
+                                      font=AppConfig.FONT_BODY_SMALL, text_color=AppConfig.COLOR_STATUS_ERROR)
+        self.lbl_error.pack(fill="x", pady=(4, 10))
+
+        buttons, _, _ = dialog_buttons(frame, "Add", self._confirm, "Cancel", self._close)
+        buttons.pack(fill="x")
+        self._on_mode()
+
+        self.bind("<Return>", lambda e: self._confirm())
+        self.bind("<Escape>", lambda e: self._close())
+        apply_rounded_corners(self)
+        self.update_idletasks()
+        center_on_parent(self, parent, self.winfo_reqwidth(), self.winfo_reqheight())
+        self.transient(parent)
+        # The properties editor holds the grab: hand it back on close.
+        self._prev_grab = None
+        try:
+            self._prev_grab = self.grab_current()
+            self.wait_visibility()
+            self.grab_set()
+        except (KeyError, tk.TclError) as e:
+            logger.debug("Scheduled command dialog grab failed: %s", e)
+        self.entry_command.focus_set()
+
+    def _on_mode(self, *_):
+        interval = self.var_mode.get() == self._MODES[0]
+        self.entry_value.delete(0, "end")
+        self.entry_value.insert(0, "30" if interval else "18:00")
+        self.lbl_unit.configure(text="minutes" if interval else "24-hour HH:MM")
+
+    def _confirm(self):
+        from app.core.scheduled_commands import ScheduledCommandError, normalize_task
+        raw = {"command": self.entry_command.get()}
+        if self.var_mode.get() == self._MODES[0]:
+            raw.update(type="interval", interval_minutes=self.entry_value.get())
+        else:
+            raw.update(type="time", time=self.entry_value.get())
+        try:
+            self.task = normalize_task(raw)
+        except ScheduledCommandError as e:
+            self.lbl_error.configure(text=str(e))
+            return
+        self._close()
+
+    def _close(self):
+        try:
+            self.grab_release()
+        except tk.TclError as e:
+            logger.debug("Scheduled command dialog grab release failed: %s", e)
+        self.destroy()
+        if self._prev_grab is not None:
+            try:
+                if self._prev_grab.winfo_exists():
+                    self._prev_grab.grab_set()
+            except tk.TclError as e:
+                logger.debug("Could not restore parent grab: %s", e)
+
+
 class ServerPropertiesEditor(ZBBToplevel):
     def __init__(self, parent, server_name, logic_module, zbb_manager=None, on_saved=None, on_icon_changed=None):
         super().__init__(parent)
@@ -644,7 +738,117 @@ class ServerPropertiesEditor(ZBBToplevel):
         self.entry_bk_retention.insert(0, str(bk_cfg.get("retention_count", 10)))
         self._grid_control(card_bk, self.entry_bk_retention)
 
+        self._setup_scheduled_commands_card()
+
         self.toggle_automation_inputs()
+
+    # ------------------------------------------------------------------
+    # Scheduled commands (saved as soon as they are edited, like backups)
+    # ------------------------------------------------------------------
+    def _setup_scheduled_commands_card(self):
+        card = self.create_section_frame(self.frame_automation, "Scheduled Commands")
+        body = ctk.CTkFrame(card, fg_color="transparent")
+        body.grid(row=0, column=0, columnspan=4, sticky="ew", padx=12, pady=10)
+        body.grid_columnconfigure(0, weight=1)
+
+        hint = ctk.CTkLabel(
+            body, anchor="w", justify="left", font=self.font_small, text_color=AppConfig.COLOR_TEXT_GRAY,
+            text="Console commands sent on a timer while the server is running: announcements, "
+                 "save-all, anything you would type yourself. Changes here apply immediately.")
+        hint.grid(row=0, column=0, sticky="ew")
+        self._wrap_to_width(hint, container=card, margin=44)
+
+        self._sched_rows = ctk.CTkFrame(body, fg_color="transparent")
+        self._sched_rows.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self._sched_rows.grid_columnconfigure(0, weight=1)
+
+        btn_add = ctk.CTkButton(
+            body, text="Add Command", image=icon("plus", 13, AppConfig.COLOR_TEXT_ON_ACCENT), width=140, height=30,
+            corner_radius=AppConfig.RADIUS_BTN, command=self._add_scheduled_command,
+            fg_color=AppConfig.COLOR_BTN_PRIMARY, hover_color=AppConfig.COLOR_BTN_PRIMARY_HOVER,
+            text_color=AppConfig.COLOR_TEXT_ON_ACCENT)
+        btn_add.grid(row=2, column=0, sticky="w", pady=(10, 0))
+
+        self._sched_tasks = self._load_scheduled_commands()
+        self._render_scheduled_commands()
+
+    def _load_scheduled_commands(self) -> list:
+        from app.core.scheduled_commands import load_tasks
+        return load_tasks(self.server_name)
+
+    def _save_scheduled_commands(self, tasks: list) -> bool:
+        """Persist the list; on a rejected task show why and keep the old one."""
+        if self.zbb_manager:
+            ok, error = self.zbb_manager.set_scheduled_commands(self.server_name, tasks)
+        else:
+            from app.core.scheduled_commands import ScheduledCommandError, save_tasks
+            try:
+                save_tasks(self.server_name, tasks)
+                ok, error = True, None
+            except ScheduledCommandError as e:
+                ok, error = False, str(e)
+        if not ok:
+            ZBBDialog.info(self, "Scheduled Command", error, kind="error")
+            return False
+        self._sched_tasks = self._load_scheduled_commands()
+        self._render_scheduled_commands()
+        return True
+
+    def _render_scheduled_commands(self):
+        from app.core.scheduled_commands import describe_schedule
+        for child in self._sched_rows.winfo_children():
+            child.destroy()
+        if not self._sched_tasks:
+            ctk.CTkLabel(self._sched_rows, text="No scheduled commands yet.", anchor="w",
+                         font=self.font_small, text_color=AppConfig.COLOR_TEXT_MUTED).grid(
+                row=0, column=0, sticky="w", pady=4)
+            return
+        for index, task in enumerate(self._sched_tasks):
+            row = ctk.CTkFrame(self._sched_rows, corner_radius=AppConfig.RADIUS_BTN,
+                               fg_color=(AppConfig.COLOR_BG_SIDEBAR_LIGHT, AppConfig.COLOR_BG_DARK))
+            row.grid(row=index, column=0, sticky="ew", pady=2)
+            row.grid_columnconfigure(0, weight=1)
+
+            command = task["command"] if len(task["command"]) <= 44 else task["command"][:43] + "…"
+            lbl = ctk.CTkLabel(row, text=command, anchor="w", font=AppConfig.FONT_MONO)
+            lbl.grid(row=0, column=0, sticky="ew", padx=(10, 8), pady=6)
+            if command != task["command"]:
+                lbl.tooltip_ref = ToolTip(lbl, task["command"])
+
+            ctk.CTkLabel(row, text=describe_schedule(task), font=AppConfig.FONT_MICRO,
+                         fg_color=AppConfig.COLOR_BADGE_NEUTRAL_BG, text_color=AppConfig.COLOR_BADGE_NEUTRAL_TEXT,
+                         corner_radius=AppConfig.RADIUS_BADGE, padx=8, pady=2).grid(row=0, column=1, padx=(0, 8))
+
+            switch = _bare_switch(row, command=lambda i=index: self._toggle_scheduled_command(i))
+            if task.get("enabled", True):
+                switch.select()
+            switch.grid(row=0, column=2, padx=(0, 6))
+            switch.tooltip_ref = ToolTip(switch, "Enabled")
+
+            btn_delete = ctk.CTkButton(
+                row, text="", image=icon("trash", 13), width=30, height=26,
+                corner_radius=AppConfig.RADIUS_BTN, fg_color="transparent", hover_color=AppConfig.COLOR_BTN_GHOST_HOVER,
+                command=lambda i=index: self._delete_scheduled_command(i))
+            btn_delete.grid(row=0, column=3, padx=(0, 6))
+            btn_delete.tooltip_ref = ToolTip(btn_delete, "Delete this scheduled command")
+
+    def _add_scheduled_command(self):
+        dialog = ScheduledCommandDialog(self)
+        self.wait_window(dialog)
+        if dialog.task is not None:
+            self._save_scheduled_commands([*self._sched_tasks, dialog.task])
+
+    def _toggle_scheduled_command(self, index: int):
+        tasks = [dict(task) for task in self._sched_tasks]
+        tasks[index]["enabled"] = not tasks[index].get("enabled", True)
+        self._save_scheduled_commands(tasks)
+
+    def _delete_scheduled_command(self, index: int):
+        task = self._sched_tasks[index]
+        if not ZBBDialog.confirm(self, "Delete Scheduled Command", f"Delete '{task['command']}'?",
+                                 confirm_text="Delete", danger=True):
+            return
+        self._save_scheduled_commands([t for i, t in enumerate(self._sched_tasks) if i != index])
 
     def toggle_automation_inputs(self, *args):
         enabled = self.var_auto_restart.get()
@@ -1013,13 +1217,28 @@ class ServerPropertiesEditor(ZBBToplevel):
         threading.Thread(target=_import, daemon=True).start()
 
     @staticmethod
-    def _wrap_to_width(label) -> None:
-        """Wrap a hint to the width it is actually given (the dialog resizes)."""
+    def _wrap_to_width(label, container=None, margin: int = 30) -> None:
+        """Wrap a hint to the width of `container` (default: the label's
+        parent), which the dialog resizes.
+
+        Driven by the container, never by the label's own <Configure>: a
+        label's requested width follows its wraplength, so in a layout that
+        can grow (grid column, scrollable content) wrapping to the label's
+        own width feeds back into that width and never settles.
+        """
+        container = container or label.master
+
+        # A binding on a toplevel also sees its descendants' events. (A CTk
+        # frame reports its inner canvas as event.widget, so only filter there.)
+        is_window = isinstance(container, (tk.Tk, tk.Toplevel))
+
         def _rewrap(event):
-            width = label._reverse_widget_scaling(event.width)
-            if abs(width - label.cget("wraplength")) > 2:
+            if is_window and event.widget is not container:
+                return
+            width = int(label._reverse_widget_scaling(event.width)) - margin
+            if width > 50 and abs(width - label.cget("wraplength")) > 2:
                 label.configure(wraplength=width)
-        label.bind("<Configure>", _rewrap, add="+")
+        container.bind("<Configure>", _rewrap, add="+")
 
     def setup_world_tab(self):
         hint = ctk.CTkLabel(
@@ -1028,7 +1247,7 @@ class ServerPropertiesEditor(ZBBToplevel):
             font=self.font_small, text_color=AppConfig.COLOR_TEXT_GRAY, anchor="w", justify="left",
         )
         hint.pack(fill="x", padx=15, pady=(4, 0))
-        self._wrap_to_width(hint)
+        self._wrap_to_width(hint, margin=44)
         self._build_tab_from_config(self.frame_world, "World")
 
     def setup_network_tab(self):
