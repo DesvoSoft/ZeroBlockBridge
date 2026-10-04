@@ -206,6 +206,13 @@ class _Painters:
         d.arc([0.46 * s, 0.30 * s, 0.90 * s, 0.70 * s], 270, 90, fill=c, width=w)
         d.line([(0.34 * s, 0.50 * s), (0.66 * s, 0.50 * s)], fill=c, width=w)
 
+    @staticmethod
+    def chart(d, s, c, w):
+        # Axes with a rising line: history / statistics.
+        d.line([(0.14 * s, 0.12 * s), (0.14 * s, 0.86 * s), (0.90 * s, 0.86 * s)], fill=c, width=w, joint="curve")
+        d.line([(0.30 * s, 0.66 * s), (0.46 * s, 0.44 * s), (0.62 * s, 0.56 * s), (0.86 * s, 0.24 * s)],
+               fill=c, width=w, joint="curve")
+
 
 def _render(name: str, size: int, color: str) -> Image.Image:
     img, draw, s = _canvas(size)

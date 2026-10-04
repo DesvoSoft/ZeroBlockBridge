@@ -328,6 +328,14 @@ class MCTunnelApp(ctk.CTk):
         self.btn_config.pack(side="right", padx=(2, 10))
         ToolTip(self.btn_config, "Server settings")
 
+        self.btn_performance = ctk.CTkButton(
+            self.status_hero_row, text="", image=icon("chart", 14), width=36, height=36,
+            corner_radius=AppConfig.RADIUS_BTN, fg_color="transparent", hover_color=_ghost_hover,
+            command=self.open_performance,
+        )
+        self.btn_performance.pack(side="right", padx=2)
+        ToolTip(self.btn_performance, "Performance history")
+
         self.btn_open_folder = ctk.CTkButton(
             self.status_hero_row, text="", image=icon("folder", 13), width=36, height=36,
             corner_radius=AppConfig.RADIUS_BTN, fg_color="transparent", hover_color=_ghost_hover,
@@ -1197,6 +1205,16 @@ class MCTunnelApp(ctk.CTk):
             self.lbl_ram.configure(text=format_memory(used) if used else "")
             self._ram_tooltip.text = memory_tooltip(limit) if used and limit else ""
         self.after(0, _apply)
+
+    def open_performance(self):
+        if getattr(self, "performance_window", None) is not None and self.performance_window.winfo_exists():
+            self.performance_window.lift()
+            self.performance_window.focus()
+            return
+        from app.ui.performance_dialog import PerformanceDialog
+        server = self.zbb_manager.performance.snapshot()["server"] or self.zbb_manager.current_server
+        limit = logic.get_server_ram(server) if server else None
+        self.performance_window = PerformanceDialog(self, self.zbb_manager, memory_limit_mb=limit)
 
     def open_app_settings(self):
         if getattr(self, "app_settings_window", None) is not None and self.app_settings_window.winfo_exists():
