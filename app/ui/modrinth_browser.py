@@ -132,7 +132,7 @@ class ModrinthBrowser(ctk.CTkFrame):
 
     def __init__(self, master, get_server_info: Callable = None,
                  create_snapshot: Callable = None, is_server_running: Callable = None,
-                 on_installed_count: Callable = None, **kwargs):
+                 on_installed_count: Callable = None, get_join_address: Callable = None, **kwargs):
         """
         Args:
             master: Parent widget (the tab frame).
@@ -152,6 +152,9 @@ class ModrinthBrowser(ctk.CTkFrame):
         self.create_snapshot = create_snapshot
         self.is_server_running = is_server_running
         self.on_installed_count = on_installed_count
+        # Tunnel address players connect to, when one is online (for the
+        # install notes of the "For Players" zip).
+        self.get_join_address = get_join_address
         self.client = ModrinthClient()
 
         # Search state
@@ -318,7 +321,7 @@ class ModrinthBrowser(ctk.CTkFrame):
             self._opt_tooltip.text = "Vanilla servers can't load the Optimizer Bundle."
         else:
             self.lbl_context.configure(
-                text=f"Installing to: {server_name} · {engine} {mc_version}",
+                text=f"Installing to: {server_name} · {engine} · Minecraft {mc_version}",
                 text_color=AppConfig.COLOR_TEXT_GRAY, image=None, compound="center",
             )
             self._type_tooltip.text = f"Content types filtered for {engine}."
@@ -455,6 +458,16 @@ class ModrinthBrowser(ctk.CTkFrame):
             command=self._on_install_optimizers,
         )
         self.btn_opt.pack(side="right")
+        # Which mods players need on their own game + a zip to send them.
+        self.btn_player_mods = ctk.CTkButton(
+            actions_row, text="For Players", image=icon("user", 12), width=100, height=28,
+            corner_radius=AppConfig.RADIUS_BTN, fg_color=AppConfig.COLOR_BTN_GHOST,
+            hover_color=AppConfig.COLOR_BTN_GHOST_HOVER, text_color=AppConfig.COLOR_TEXT_PRIMARY,
+            font=AppConfig.FONT_LABEL_SMALL, command=self._on_player_mods,
+        )
+        self.btn_player_mods.pack(side="right", padx=(0, 8))
+        ToolTip(self.btn_player_mods,
+                "See which mods players must install to join,\nand save them as a zip to share")
         self._opt_tooltip = ToolTip(
             self.btn_opt,
             "Fabric: Fabric API, Lithium, FerriteCore, Krypton, Spark\n"
@@ -1968,6 +1981,24 @@ class ModrinthBrowser(ctk.CTkFrame):
     # ------------------------------------------------------------------
     # Optimizer bundle
     # ------------------------------------------------------------------
+    def _on_player_mods(self):
+        ctx = self._resolve_server_context()
+        if not ctx:
+            self._set_status("Select a server first.", kind="warning")
+            return
+        server_name, mc_version, loader = ctx
+        if loader not in ("fabric", "forge"):
+            ZBBDialog.info(
+                self.winfo_toplevel(), "Nothing to Install",
+                "Players only need matching mods on Fabric and Forge servers. "
+                "Plugins run on the server alone: players join this one with a plain "
+                f"Minecraft {mc_version} game.",
+            )
+            return
+        from app.ui.client_mods_dialog import ClientModsDialog
+        address = self.get_join_address() if self.get_join_address else ""
+        ClientModsDialog(self.winfo_toplevel(), server_name, mc_version, loader, join_address=address or "")
+
     def _on_install_optimizers(self):
         ctx = self._resolve_install_context()
         if not ctx:
