@@ -11,8 +11,10 @@ ctk = pytest.importorskip("customtkinter")
 from app.ui.ui_components import ConsoleWidget  # noqa: E402
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def root():
+    # One Tk interpreter for the module: creating one per test makes Tcl's
+    # init intermittently fail on Windows ("Can't find a usable init.tcl").
     try:
         win = ctk.CTk()
     except tk.TclError as e:
@@ -23,6 +25,8 @@ def root():
 
 
 def _console(root, max_lines=50):
+    for child in root.winfo_children():
+        child.destroy()
     console = ConsoleWidget(root, max_lines=max_lines)
     console.pack(fill="both", expand=True)
     root.update()

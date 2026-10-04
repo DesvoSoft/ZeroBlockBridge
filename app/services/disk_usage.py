@@ -4,6 +4,7 @@ Synchronous walkers -- callers run them in daemon threads (JDK caches and
 server dirs can hold tens of thousands of files).
 """
 import logging
+import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -13,16 +14,26 @@ def dir_size(path: Path) -> int:
     """Total size in bytes of every file under `path` (0 if missing)."""
     if not path.exists():
         return 0
+    # os.scandir instead of rglob + is_file + stat: on Windows the directory
+    # listing already carries each entry's type and size, so a world with
+    # tens of thousands of region files costs one syscall per folder instead
+    # of several per file.
     total = 0
-    try:
-        for entry in path.rglob("*"):
-            try:
-                if entry.is_file():
-                    total += entry.stat().st_size
-            except OSError:
-                continue
-    except OSError as exc:
-        logger.debug("dir_size walk failed for %s: %s", path, exc)
+    pending = [str(path)]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError as exc:
+            logger.debug("dir_size walk failed for %s: %s", folder, exc)
     return total
 
 

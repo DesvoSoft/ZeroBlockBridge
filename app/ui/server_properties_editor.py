@@ -1043,9 +1043,23 @@ class ServerPropertiesEditor(ZBBToplevel):
         used_keys = set(self.widgets.keys())
         used_keys.update(["motd", "server-ip", "server-port", "white-list", "enforce-whitelist"]) 
         
-        for key, val in self.properties.items():
-            if key not in used_keys and "rcon" not in key and "query" not in key:
-                self.add_field_to_section(card_other, key, key, "entry")
+        other_keys = [key for key in self.properties
+                      if key not in used_keys and "rcon" not in key and "query" not in key]
+        # Below the fold and often 40+ rows (~20 ms each): added a few per
+        # idle pass so the tab opens right away instead of after a second.
+        # Rows not built yet are simply not edited, so Save leaves them alone.
+        self._add_other_properties(card_other, other_keys)
+
+    _OTHER_ROWS_PER_PASS = 6
+
+    def _add_other_properties(self, card, keys):
+        if not keys or not card.winfo_exists():
+            return
+        for key in keys[:self._OTHER_ROWS_PER_PASS]:
+            self.add_field_to_section(card, key, key, "entry")
+        rest = keys[self._OTHER_ROWS_PER_PASS:]
+        if rest:
+            self.after(15, lambda: self._add_other_properties(card, rest))
 
     def change_icon(self):
         file_path = filedialog.askopenfilename(
