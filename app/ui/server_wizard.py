@@ -41,6 +41,7 @@ class ServerWizard(ZBBToplevel):
 
         self.on_complete_callback = on_complete_callback
         self._completed = False
+        self._search_job = None
         self.current_step = 1
         self.total_steps = 6
         
@@ -278,7 +279,7 @@ class ServerWizard(ZBBToplevel):
         search_row.pack(fill="x", pady=(0, 10))
         self.entry_search = ctk.CTkEntry(search_row, placeholder_text="e.g. 1.20.1", corner_radius=AppConfig.RADIUS_BTN, height=36)
         self.entry_search.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self.entry_search.bind("<KeyRelease>", lambda e: self._render_versions())
+        self.entry_search.bind("<KeyRelease>", self._schedule_version_search)
         self.btn_refresh = ctk.CTkButton(search_row, text="Refresh", image=icon("refresh", 13), width=100, height=36, corner_radius=AppConfig.RADIUS_BTN,
                                          fg_color=AppConfig.COLOR_BTN_GHOST, text_color=AppConfig.COLOR_TEXT_PRIMARY, hover_color=AppConfig.COLOR_BTN_GHOST_HOVER,
                                          command=self._force_refresh_versions)
@@ -465,10 +466,11 @@ class ServerWizard(ZBBToplevel):
         self.java_detected_menu.configure(state="normal" if use_detected and self._detected_java else "disabled")
         if not use_detected:
             required = get_required_java(self.version_var.get())
-            self.lbl_java_status.configure(
-                text=f"Will auto-download Java {required} for this server.",
-                text_color=AppConfig.COLOR_TEXT_GRAY
-            )
+            if any(inst.major == required and inst.source == "PORTABLE" for inst in self._detected_java or []):
+                text = f"Java {required} is already downloaded and will be used for this server."
+            else:
+                text = f"Java {required} will be downloaded for this server if it is not installed yet."
+            self.lbl_java_status.configure(text=text, text_color=AppConfig.COLOR_TEXT_GRAY)
 
     def update_ram_from_entry(self, event=None):
         try:
@@ -494,11 +496,27 @@ class ServerWizard(ZBBToplevel):
         pct = ram / total
         self.lbl_ram_util.configure(text=f"{pct*100:.0f}% of system RAM")
 
+    _SEARCH_DEBOUNCE_MS = 200
+
+    def _schedule_version_search(self, _event=None):
+        """Re-filter once typing pauses: each rebuild recreates up to 100
+        radio buttons, and one per keystroke made typing visibly lag."""
+        if self._search_job is not None:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(self._SEARCH_DEBOUNCE_MS, self._run_version_search)
+
+    def _run_version_search(self):
+        self._search_job = None
+        if self.current_step == 2 and self.scroll_versions.winfo_exists():
+            self._render_versions()
+
     def _render_versions(self):
         for widget in self.scroll_versions.winfo_children():
             widget.destroy()
 
         engine = self.engine_var.get()
+        # Read here: Tk widgets must not be touched from the worker below.
+        search_q = self.entry_search.get().lower()
 
         # Fetch happens in background — a fast search keystroke or engine
         # switch can spawn several overlapping fetches; sequence counter
@@ -516,7 +534,6 @@ class ServerWizard(ZBBToplevel):
         def fetch_and_render():
             import re
             versions = self.vm.get_versions(engine)
-            search_q = self.entry_search.get().lower()
 
             def version_key(v):
                 try:

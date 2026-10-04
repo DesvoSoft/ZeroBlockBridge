@@ -12,6 +12,7 @@ import logging
 import subprocess
 import sys
 import threading
+import tkinter as tk
 from pathlib import Path
 
 import customtkinter as ctk
@@ -555,12 +556,42 @@ class AppSettingsDialog(ZBBToplevel):
             confirm_text="Delete", danger=True,
         ):
             return
-        if self.zbb_manager.purge_jdk(version):
-            Toast.show(self, f"Java {version} deleted.", toast_type="success")
-        else:
-            Toast.show(self, "Cannot delete while the server is running.", toast_type="warning")
-        self._refresh_jdks()
-        self._refresh_storage()
+        self._run_maintenance(
+            lambda: self.zbb_manager.purge_jdk(version),
+            lambda ok: Toast.show(self, f"Java {version} deleted.", toast_type="success") if ok
+            else Toast.show(self, "Cannot delete while the server is running.", toast_type="warning"),
+            refresh_jdks=True,
+        )
+
+    def _run_maintenance(self, work, done, refresh_jdks: bool = False) -> None:
+        """Run a delete/purge off the Tk thread (removing a ~300 MB runtime
+        or every crash report froze the dialog), then report and refresh."""
+        def _finish(result):
+            if not self.winfo_exists():
+                return
+            done(result)
+            if refresh_jdks:
+                self._refresh_jdks()
+            self._refresh_storage()
+
+        def _failed(error):
+            if self.winfo_exists():
+                Toast.show(self, f"Operation failed: {error}", toast_type="error")
+
+        def _worker():
+            try:
+                result = work()
+                callback = lambda: _finish(result)  # noqa: E731
+            except Exception as exc:
+                logger.exception("Maintenance task failed")
+                error = str(exc)
+                callback = lambda: _failed(error)  # noqa: E731
+            try:
+                self.after(0, callback)
+            except (RuntimeError, tk.TclError) as e:
+                logger.debug("Settings dialog closed before the task finished: %s", e)
+
+        threading.Thread(target=_worker, daemon=True, name="SettingsMaintenance").start()
 
     def _purge_unused(self):
         if not ZBBDialog.confirm(
@@ -569,12 +600,12 @@ class AppSettingsDialog(ZBBToplevel):
             confirm_text="Purge", danger=True,
         ):
             return
-        if self.zbb_manager.purge_unused_jdks():
-            Toast.show(self, "Unused runtimes purged.", toast_type="success")
-        else:
-            Toast.show(self, "Cannot purge while the server is running.", toast_type="warning")
-        self._refresh_jdks()
-        self._refresh_storage()
+        self._run_maintenance(
+            self.zbb_manager.purge_unused_jdks,
+            lambda ok: Toast.show(self, "Unused runtimes purged.", toast_type="success") if ok
+            else Toast.show(self, "Cannot purge while the server is running.", toast_type="warning"),
+            refresh_jdks=True,
+        )
 
     def _refresh_detected_javas(self, force: bool = False):
         frame = self._detected_rows_frame
@@ -740,12 +771,11 @@ class AppSettingsDialog(ZBBToplevel):
             confirm_text="Delete", danger=True,
         ):
             return
-        removed = self.zbb_manager.purge_crash_reports()
-        if removed:
-            Toast.show(self, f"Crash reports cleared ({removed} server folders).", toast_type="success")
-        else:
-            Toast.show(self, "No crash reports to clear.", toast_type="info")
-        self._refresh_storage()
+        self._run_maintenance(
+            self.zbb_manager.purge_crash_reports,
+            lambda removed: Toast.show(self, f"Crash reports cleared ({removed} server folders).", toast_type="success")
+            if removed else Toast.show(self, "No crash reports to clear.", toast_type="info"),
+        )
 
     # ------------------------------------------------------------------
     # Tab: About

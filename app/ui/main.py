@@ -727,9 +727,15 @@ class MCTunnelApp(ctk.CTk):
             return
         self.on_server_select(last_server)
         last_tab = settings.get("last_console_tab")
-        if last_tab in ("Tunnel Log", "Players", "Mods"):
+        if last_tab in ("Tunnel Log", "Players", "Mods") and self._tab_enabled(last_tab):
             self.console_tabs.set(last_tab)
             self._on_console_tab_changed()
+
+    def _tab_enabled(self, name: str) -> bool:
+        try:
+            return self.console_tabs._segmented_button._buttons_dict[name].cget("state") != "disabled"
+        except (AttributeError, KeyError):
+            return True
 
     def _update_mods_tab_state(self):
         """Players needs a selected server; Mods also needs an engine that can
@@ -757,6 +763,8 @@ class MCTunnelApp(ctk.CTk):
             self._mods_tab_tooltip.text = tip
         if not enabled.get(self.console_tabs.get(), True):
             self.console_tabs.set("Console")
+            from app.services.settings_manager import SettingsManager
+            SettingsManager().set("last_console_tab", "Console")
 
     def on_server_delete(self, server_name):
         if self.zbb_manager.is_server_active(server_name):
@@ -1421,11 +1429,20 @@ class MCTunnelApp(ctk.CTk):
                 Toast.show(self, "No .jar file found in the selected folder.", toast_type="error")
                 return
                 
-            if self.zbb_manager.load_server_manually(folder):
-                self.load_servers() # Refresh list
-                Toast.show(self, "Server loaded successfully!", toast_type="success")
-        except Exception as e:
+        except OSError as e:
             Toast.show(self, f"Failed to load server: {e}", toast_type="error")
+            return
+
+        def _link():
+            try:
+                self.zbb_manager.load_server_manually(folder)
+            except Exception as e:
+                self.after(0, lambda e=e: Toast.show(self, f"Failed to load server: {e}", toast_type="error"))
+                return
+            self.after(0, self.load_servers)
+            self.after(0, lambda: Toast.show(self, "Server loaded successfully!", toast_type="success"))
+
+        self.executor.submit(_link)
 
     def on_close(self):
         if getattr(self, "_closing", False):
