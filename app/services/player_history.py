@@ -83,6 +83,22 @@ class PlayerHistory:
             elapsed = max(0.0, (now - started).total_seconds())
             record["playtime_seconds"] = int(record.get("playtime_seconds", 0) + elapsed)
 
+    def checkpoint(self, now: datetime.datetime) -> bool:
+        """Bank the playtime of sessions still open and restart their clocks.
+        True when something was banked. Without this an app kill (or a power
+        cut) lost the whole session of everyone online."""
+        if not self._open:
+            return False
+        for name, started in list(self._open.items()):
+            record = self.records.get(name)
+            if record is None:
+                continue
+            elapsed = max(0.0, (now - started).total_seconds())
+            record["playtime_seconds"] = int(record.get("playtime_seconds", 0) + elapsed)
+            record["last_seen"] = _iso(now)
+            self._open[name] = now
+        return True
+
     def leave_all(self, now: datetime.datetime) -> None:
         for name in list(self._open):
             self.leave(name, now)
@@ -122,6 +138,7 @@ class PlayerHistoryTracker:
         self._lock = threading.Lock()
         self._history: Optional[PlayerHistory] = None
         self._online: set[str] = set()
+        self._last_checkpoint: Optional[datetime.datetime] = None
         event_bus.subscribe(ServerEvent.PLAYER_LIST, self._on_player_list)
         event_bus.subscribe(ServerEvent.STOPPED, self._on_stopped)
 
@@ -129,6 +146,21 @@ class PlayerHistoryTracker:
         self._events.unsubscribe(ServerEvent.PLAYER_LIST, self._on_player_list)
         self._events.unsubscribe(ServerEvent.STOPPED, self._on_stopped)
         self._on_stopped()
+
+    CHECKPOINT_SECONDS = 300
+
+    def checkpoint(self) -> None:
+        """Called from the scheduler tick; saves at most every CHECKPOINT_SECONDS."""
+        with self._lock:
+            if self._history is None or not self._online:
+                return
+            now = self._clock()
+            if (self._last_checkpoint is not None
+                    and (now - self._last_checkpoint).total_seconds() < self.CHECKPOINT_SECONDS):
+                return
+            self._last_checkpoint = now
+            if self._history.checkpoint(now):
+                self._history.save()
 
     def _history_for_current(self) -> Optional[PlayerHistory]:
         server = self._get_server_name()

@@ -1055,7 +1055,8 @@ class MCTunnelApp(ctk.CTk):
             return
         # Immediate feedback, and no second click while Java is being resolved
         # (detection, bytecode scan, JDK download) before the process exists.
-        self.btn_start.configure(state="disabled", fg_color=AppConfig.COLOR_BTN_GHOST)
+        # Stop is offered right away: it cancels the pending launch.
+        self._show_run_stop(self.btn_start, self.btn_stop, running=True, side="right")
         self.lbl_status.configure(text="● Preparing…", text_color=AppConfig.COLOR_STATUS_STARTING)
 
         def _start():
@@ -1493,6 +1494,8 @@ class MCTunnelApp(ctk.CTk):
         # Cancel in-flight UI tasks immediately (downloads, link checks, etc.)
         self.executor.shutdown(wait=False, cancel_futures=True)
         MODRINTH_ICON_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+        from app.services.player_heads import HEAD_EXECUTOR
+        HEAD_EXECUTOR.shutdown(wait=False, cancel_futures=True)
 
         self._shutdown_event = threading.Event()
 

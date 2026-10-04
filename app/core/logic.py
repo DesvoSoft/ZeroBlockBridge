@@ -1038,14 +1038,16 @@ class Scheduler:
     def get_warning_message(remaining_seconds, sent_warnings):
         if remaining_seconds is None or remaining_seconds <= 0:
             return None, None
-        if 3600 < remaining_seconds <= 3630 and '1h' not in sent_warnings:
-            return '1h', "Server will restart in 1 hour!"
-        if 1800 < remaining_seconds <= 1830 and '30m' not in sent_warnings:
-            return '30m', "Server will restart in 30 minutes!"
-        if 900 < remaining_seconds <= 930 and '15m' not in sent_warnings:
-            return '15m', "Server will restart in 15 minutes!"
-        if 60 < remaining_seconds <= 90 and '1m' not in sent_warnings:
-            return '1m', "Server will restart in 1 minute!"
+        # Each window is 90 s wide around its mark. The scheduler checks every
+        # 30 s plus whatever a tick takes: the old 30 s windows were missed
+        # whenever a tick ran a little late.
+        for key, mark, message in (
+                ('1h', 3600, "Server will restart in 1 hour!"),
+                ('30m', 1800, "Server will restart in 30 minutes!"),
+                ('15m', 900, "Server will restart in 15 minutes!"),
+                ('1m', 60, "Server will restart in 1 minute!")):
+            if mark - 60 < remaining_seconds <= mark + 30 and key not in sent_warnings:
+                return key, message
         return None, None
 
 

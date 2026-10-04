@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 class ServerOrchestrator:
     def __init__(self, manager):
         self.manager = manager
+        # Set by stop_server() while a start is in flight (Java detection,
+        # bytecode scan, JDK download): the launch is then abandoned.
+        self._cancel_start = threading.Event()
 
     def start_server(self) -> bool:
         if not check_disk_space(min_gb=1):
@@ -27,6 +30,7 @@ class ServerOrchestrator:
             return False
 
         with self.manager._start_lock:
+            self._cancel_start.clear()
             try:
                 return self._start_locked()
             except Exception as e:
@@ -100,9 +104,19 @@ class ServerOrchestrator:
         else:
             java_bin = java_path
 
+        if self._cancel_start.is_set():
+            manager.state = ServerState.OFFLINE
+            manager.events.emit(ServerEvent.CONSOLE_LINE, "[System] Start cancelled.")
+            return False
         return manager._launch_server(ram, java_bin, use_aikars, required_java, config)
 
     def stop_server(self) -> None:
+        if self.manager._start_lock.locked():
+            # No process yet: nothing to stop, but the start must not finish.
+            self._cancel_start.set()
+        with self.manager._restart_warnings_lock:
+            # "Restart in 1 hour" was announced for a run that is ending.
+            self.manager.restart_warnings_sent.clear()
         self.manager.state = ServerState.STOPPING
         # Full monitor teardown BEFORE stopping: the watchdog must not see the
         # STOPPED as a crash (HA-03), and heartbeat/lag/crash-reporter must not
@@ -415,6 +429,7 @@ class SchedulerOrchestrator:
                                 logger.exception("ServerTickThread: scheduled-commands check failed")
                             try:
                                 self.manager.performance.sample()
+                                self.manager._player_history.checkpoint()
                             except Exception:
                                 logger.exception("ServerTickThread: performance sample failed")
                             self.manager.backup_orchestrator._check_auto_backup()
