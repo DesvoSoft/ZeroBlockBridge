@@ -354,6 +354,28 @@ class PlayitApiClient:
         if port_start:
             return f"{domain}:{port_start}"
         return domain
+    def tunnel_address_for_port(self, local_port: int) -> Optional[str]:
+        """Public address of the tunnel that forwards to `local_port`, or
+        None when no tunnel reports that port (or the API call fails)."""
+        try:
+            tunnels = self.list_tunnels()
+        except PlayitApiException:
+            return None
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict):
+                continue
+            origin = (tunnel.get("origin") or {}).get("data") or {}
+            port = tunnel.get("local_port") or origin.get("local_port")
+            try:
+                matches = int(port) == int(local_port)
+            except (TypeError, ValueError):
+                matches = False
+            if matches:
+                address = self.get_tunnel_address(tunnel)
+                if address:
+                    return address
+        return None
+
     def get_tunnels(self) -> List[str]:
         """Public addresses of all assigned tunnels as 'domain:port' strings;
         empty when none are assigned or the API call fails."""

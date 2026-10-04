@@ -703,7 +703,7 @@ class PlayitManager:
                 try:
                     addresses = self.api_client.get_tunnels()
                     if addresses:
-                        address = addresses[0]
+                        address = self._address_for_current_port(addresses)
                         with self._lock:
                             if address == self.current_address:
                                 continue
@@ -728,6 +728,20 @@ class PlayitManager:
                 # Must never let an unexpected error kill this daemon thread —
                 # that would silently stop DNS resolution for the rest of the session.
                 logger.exception("[Playit] DNS polling loop: unhandled error in iteration")
+
+    def _address_for_current_port(self, addresses: list) -> str:
+        """With several tunnels on the agent (one per server port), the one
+        for the running server's port; the first address when the API does
+        not say which is which."""
+        if len(addresses) > 1:
+            try:
+                matched = self.api_client.tunnel_address_for_port(self._current_port)
+            except Exception as e:
+                logger.debug("[Playit] Tunnel lookup by port failed: %s", e)
+                matched = None
+            if isinstance(matched, str) and matched in addresses:
+                return matched
+        return addresses[0]
 
     def _heartbeat_loop(self) -> None:
         max_attempts = 10
