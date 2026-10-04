@@ -638,6 +638,7 @@ class TestHeartbeatLoop:
     def test_no_restart_on_healthy(self, manager):
         m, _, _ = manager
         m.running = True
+        m._want_running = True
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
         m.process = mock_proc
@@ -648,13 +649,96 @@ class TestHeartbeatLoop:
 
     def test_restarts_after_10_failures(self, manager):
         m, _, _ = manager
-        m.running = True
+        # What a crashed agent really leaves behind: the reader thread has
+        # already cleared `running` and `process`.
+        m.running = False
+        m._want_running = True
         m.process = None
         with patch("time.sleep"):
             with patch.object(m, "start"):
                 m._heartbeat_loop()
                 assert m.start.call_count == 9
                 m.console_callback.assert_any_call("[Playit] CRITICAL: Max restart attempts reached. Agent halted.")
+        assert m._want_running is False
+        m.status_callback.assert_called_with("Error", None)
+
+    def test_exits_once_the_user_stops_the_tunnel(self, manager):
+        m, _, _ = manager
+        m._want_running = False
+        with patch("time.sleep") as sleep, patch.object(m, "start"):
+            m._heartbeat_loop()
+            sleep.assert_not_called()
+            m.start.assert_not_called()
+
+    def test_stop_during_backoff_cancels_the_restart(self, manager):
+        m, _, _ = manager
+        m._want_running = True
+        m.process = None
+        calls = []
+
+        def fake_sleep(seconds):
+            calls.append(seconds)
+            if len(calls) == 2:  # the backoff sleep
+                m._want_running = False
+
+        with patch("time.sleep", side_effect=fake_sleep), patch.object(m, "start"):
+            m._heartbeat_loop()
+            m.start.assert_not_called()
+
+    def test_auth_failure_is_not_restarted(self, manager):
+        m, _, _ = manager
+        m._want_running = True
+        m._auth_failed = True
+        m.process = None
+        with patch("time.sleep"), patch.object(m, "start"):
+            m._heartbeat_loop()
+            m.start.assert_not_called()
+
+
+class TestStartStopState:
+    def test_failed_binary_check_reports_error_status(self, manager):
+        m, _, _ = manager
+        with patch.object(m, "ensure_binary", return_value=False):
+            m._start_internal(25565)
+        m.status_callback.assert_called_with("Error", None)
+
+    def test_unlinked_start_reports_offline_status(self, manager, tmp_path):
+        m, _, _ = manager
+        m.toml_path = str(tmp_path / "missing.toml")
+        with patch.object(m, "ensure_binary", return_value=True):
+            m._start_internal(25565)
+        m.status_callback.assert_called_with("Offline", None)
+
+    def test_stale_stdout_address_is_cleared_on_start_and_stop(self, manager):
+        m, _, _ = manager
+        m._stdout_dns = "old.ply.gg:1234"
+        with patch.object(m, "ensure_binary", return_value=False):
+            m._start_internal(25565)
+        assert m._stdout_dns is None
+        m._stdout_dns = "old.ply.gg:1234"
+        m._want_running = True
+        with patch.object(m, "_kill_stray_by_name"):
+            m.stop(force=True)
+        assert m._stdout_dns is None and m._want_running is False
+
+    def test_stale_reader_does_not_tear_down_the_new_agent(self, manager):
+        m, _, _ = manager
+        old = MagicMock()
+        old.stdout.readline.return_value = b""
+        new = MagicMock()
+        m.running = True
+        m.process = new
+        m._read_output(old)
+        assert m.process is new and m.running is True
+
+    def test_force_stop_never_kills_by_image_name(self, manager):
+        m, _, _ = manager
+        with patch("app.core.playit_manager.subprocess.run") as run, \
+                patch.object(m, "_kill_agents_at_our_path") as by_path, \
+                patch("app.core.playit_manager.platform.system", return_value="Windows"):
+            m.stop(force=True)
+        assert not any("/IM" in str(call) for call in run.call_args_list)
+        by_path.assert_called_once_with(announce=False)
 
 
 class TestParseLine:

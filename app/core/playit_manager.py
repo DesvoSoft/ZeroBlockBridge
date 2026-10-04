@@ -61,6 +61,11 @@ class PlayitManager:
         # a playitd process (TOCTOU: process/running used to be set outside
         # any lock).
         self._starting_inflight = False
+        # The user wants the tunnel up (set on launch, cleared by stop()).
+        # `running` alone cannot drive the heartbeat: the reader thread clears
+        # it the instant the agent dies, which is exactly when a restart is due.
+        self._want_running = False
+        self._heartbeat_thread = None
 
         self._shutdown_done = False
         import atexit
@@ -79,16 +84,14 @@ class PlayitManager:
         except Exception as e:
             logger.debug("atexit_stop suppressed: %s", e)
 
-    @staticmethod
-    def _kill_stray_by_name() -> None:
-        """Last-resort: kill any remaining playit process by name."""
+    def _kill_stray_by_name(self) -> None:
+        """Last-resort: kill any remaining agent started from OUR binary.
+
+        By executable path, never by image name: `taskkill /IM playit.exe`
+        also killed a separately installed official playit agent.
+        """
         if platform.system() == "Windows":
-            for proc_name in ["playit.exe", "playit-cli.exe"]:
-                subprocess.run(
-                    ["taskkill", "/F", "/IM", proc_name],
-                    capture_output=True, check=False,
-                    **subprocess_flags(),
-                )
+            self._kill_agents_at_our_path(announce=False)
         else:
             try:
                 import psutil
@@ -344,6 +347,9 @@ class PlayitManager:
     def _start_internal(self, port: int) -> None:
         with self._lock:
             self._api_dns = None
+            # Reset with _api_dns: a stale value made every later start in
+            # the session skip both the DNS poll and the stdout parser.
+            self._stdout_dns = None
             self.current_address = None
             self._current_port = port
             self._auth_failed = False
@@ -353,6 +359,9 @@ class PlayitManager:
 
         if not self.ensure_binary():
             self.console_callback("[Playit] Binary check failed.")
+            # Every early return reports a final status, or the UI stays on
+            # "Starting..." with its buttons disabled.
+            self.status_callback("Error", None)
             return
 
         if not os.path.exists(CONFIG_DIR):
@@ -361,6 +370,7 @@ class PlayitManager:
         self.is_linked = os.path.exists(self.toml_path)
         if not self.is_linked:
             self.console_callback("[Playit] No playit.toml found. Link account first.")
+            self.status_callback("Offline", None)
             return
 
         # Validate the stored secret before launching — a dead key otherwise
@@ -418,12 +428,18 @@ class PlayitManager:
             with self._lock:
                 self.process = process
                 self.running = True
+                self._want_running = True
+                heartbeat_alive = self._heartbeat_thread is not None and self._heartbeat_thread.is_alive()
             if not self.current_address:
                 self.status_callback("Starting...", None)
 
-            threading.Thread(target=self._read_output, daemon=True).start()
+            threading.Thread(target=self._read_output, args=(process,), daemon=True).start()
             threading.Thread(target=self._dns_polling_loop, daemon=True).start()
-            threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+            # One heartbeat for the whole "tunnel wanted" period: it survives
+            # the agent restarts it triggers, keeping its attempt count and backoff.
+            if not heartbeat_alive:
+                self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+                self._heartbeat_thread.start()
 
         except OSError as e:
             self.console_callback(f"[Playit] Failed to start: {e}")
@@ -439,6 +455,9 @@ class PlayitManager:
         assignment (tunnel_count flapping 1->0->1 every ~6s).
         Only processes running OUR binary path are touched.
         """
+        self._kill_agents_at_our_path(announce=True)
+
+    def _kill_agents_at_our_path(self, announce: bool) -> None:
         try:
             import psutil
         except ImportError:
@@ -450,7 +469,8 @@ class PlayitManager:
                 if exe and os.path.normcase(exe) == target:
                     proc.kill()
                     logger.info("[Playit] Killed stale agent process pid=%d", proc.info["pid"])
-                    self.console_callback("[Playit] Killed stale agent from a previous session.")
+                    if announce:
+                        self.console_callback("[Playit] Killed stale agent from a previous session.")
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
 
@@ -461,8 +481,10 @@ class PlayitManager:
             proc = self.process
             self.process = None
             self.running = False
+            self._want_running = False
             self.current_address = None
             self._api_dns = None
+            self._stdout_dns = None
 
         if proc:
             self.console_callback("[Playit] Stopping agent...")
@@ -714,13 +736,15 @@ class PlayitManager:
         
         while True:
             with self._lock:
-                if not self.running:
+                if not self._want_running:
                     break
             time.sleep(15)
             try:
                 with self._lock:
-                    if not self.running:
+                    if not self._want_running:
                         break
+                    if self._starting_inflight:
+                        continue
 
                     is_dead = (self.process is None or self.process.poll() is not None)
 
@@ -728,6 +752,7 @@ class PlayitManager:
                     # Auth failures are not recoverable by restart — user must re-link
                     if self._auth_failed:
                         logger.warning("[Playit] Heartbeat: agent exited due to auth failure — not restarting.")
+                        self._want_running = False
                         break
 
                     attempt_count += 1
@@ -736,11 +761,16 @@ class PlayitManager:
                         self.console_callback("[Playit] CRITICAL: Max restart attempts reached. Agent halted.")
                         if self.notification_callback:
                             self.notification_callback("Playit agent failed to start after multiple attempts.", "error")
+                        self._want_running = False
+                        self.status_callback("Error", None)
                         break
                     else:
                         self.console_callback(f"[Playit] Agent dead. Restarting in {backoff}s (Attempt {attempt_count}/{max_attempts})...")
                         time.sleep(backoff)
                         backoff = min(backoff * 2, 300)
+                        with self._lock:
+                            if not self._want_running:
+                                break  # stopped by the user during the backoff
                         port = getattr(self, '_current_port', 25565)
                         threading.Thread(target=self.start, args=(port,), daemon=True).start()
                 else:
@@ -793,11 +823,14 @@ class PlayitManager:
                     self.on_ready_callback()
                 return
 
-    def _read_output(self) -> None:
+    def _read_output(self, proc=None) -> None:
+        # Bound to the process it was started for: a reader outliving a quick
+        # stop -> start must not read from, or tear down, the new agent.
+        proc = proc or self.process
         try:
-            while self.running and self.process:
+            while self.running and proc is not None and self.process is proc:
                 try:
-                    raw = self.process.stdout.readline()
+                    raw = proc.stdout.readline()
                 except Exception as e:
                     logger.warning("[Playit] readline error: %s", e)
                     break
@@ -856,10 +889,13 @@ class PlayitManager:
             self.console_callback(f"[Playit] Read error: {e}")
         finally:
             with self._lock:
-                self.running = False
-                self.process = None
-                addr = self._api_dns or self._stdout_dns
-                self.current_address = addr if addr else None
-            self.status_callback("Offline", None)
+                ours = self.process is proc or self.process is None
+                if ours:
+                    self.running = False
+                    self.process = None
+                    addr = self._api_dns or self._stdout_dns
+                    self.current_address = addr if addr else None
+            if ours:
+                self.status_callback("Offline", None)
 
 
