@@ -5,6 +5,7 @@ import sys
 import json
 import tempfile
 import shutil
+import time
 from unittest.mock import patch, MagicMock, mock_open
 
 import pytest
@@ -538,6 +539,48 @@ class TestServerRunnerLaunch:
         notifications = [c.args[1] for c in self.events.emit.call_args_list
                          if c.args and c.args[0] == ServerEvent.NOTIFICATION]
         assert any(n["type"] == "error" for n in notifications)
+
+    def _emitted(self, event):
+        return [c for c in self.events.emit.call_args_list if c.args and c.args[0] == event]
+
+    def test_spawn_failure_never_announces_starting(self):
+        from app.core.logic import ServerStartError
+        self._touch("server.jar")
+        with pytest.raises(ServerStartError):
+            self._start(popen_error=FileNotFoundError("java not found"))
+        assert self._emitted(ServerEvent.STARTING) == []
+
+    def test_starting_emitted_once_process_is_running(self):
+        self._touch("server.jar")
+        seen = []
+        runner_box = {}
+        events = MagicMock()
+        events.emit.side_effect = lambda event, *a: seen.append(
+            (event, runner_box["r"].running)) if event == ServerEvent.STARTING else None
+        with patch("app.core.logic.SERVERS_DIR", self.tmpdir), \
+                patch("app.core.logic.check_eula", return_value=True), \
+                patch("app.core.logic.probe_java", return_value=None), \
+                patch("app.core.logic._port_in_use", return_value=False), \
+                patch("app.core.logic.subprocess.Popen") as mock_popen, \
+                patch("app.core.process_job.assign_to_job"):
+            proc = MagicMock(stdout=iter([]), stderr=iter([]), pid=1)
+            proc.wait.side_effect = lambda *a, **k: time.sleep(0.2)
+            mock_popen.return_value = proc
+            runner_box["r"] = ServerRunner("srv", "1024M", events)
+            runner_box["r"].start()
+        assert seen == [(ServerEvent.STARTING, True)]
+
+    def test_pipes_are_utf8_and_tolerant(self):
+        self._touch("server.jar")
+        self._start()
+        kwargs = self.popen.call_args.kwargs
+        assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
+        assert "-Dfile.encoding=UTF-8" in self._cmd() and "-Dstdout.encoding=UTF-8" in self._cmd()
+
+    def test_aikars_flags_skip_vector_module_on_java_8(self):
+        from app.services.aikars_flags import calculate_flags
+        assert "--add-modules=jdk.incubator.vector" not in calculate_flags(2048, java_major=8)
+        assert "--add-modules=jdk.incubator.vector" in calculate_flags(2048, java_major=17)
 
 
 class TestDeleteServer:

@@ -16,6 +16,7 @@ from collections import deque
 
 from typing import Optional, Callable, Any
 
+from app.core.app_config import AppConfig
 from app.core.constants import APP_CONFIG_PATH, SERVERS_DIR, VANILLA_MANIFEST_URL, subprocess_flags, ANSI_ESCAPE_RE
 from app.core.server_events import ServerEvent
 from app.core.version_manager import VersionManager
@@ -41,6 +42,12 @@ def create_junction(source: str, dest: str) -> None:
         os.symlink(source, dest, target_is_directory=True)
 
 logger = logging.getLogger(__name__)
+
+# The server's console pipes are read and written as UTF-8. Without these a
+# piped JVM on Windows encodes with the ANSI code page: non-ASCII chat and
+# MOTDs came out mangled, and commands with accents went in mangled.
+# file.encoding covers Java <= 17, stdout/stderr.encoding Java 19+.
+_UTF8_IO_FLAGS = ("-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8")
 
 
 class ServerStartError(Exception):
@@ -545,8 +552,10 @@ class ServerRunner:
         self._preflight_port()
 
         self.events.emit(ServerEvent.CONSOLE_LINE, f"[System] Starting server with: {' '.join(cmd)}")
-        self.events.emit(ServerEvent.STARTING)
         self._spawn(cmd, server_path)
+        # After the spawn: subscribers (the header's Start/Stop swap) read
+        # `running`, and a failed spawn must not announce a start at all.
+        self.events.emit(ServerEvent.STARTING)
 
     def _fail_start(self, msg: str):
         self.events.emit(ServerEvent.CONSOLE_LINE, f"[Error] {msg}")
@@ -599,7 +608,7 @@ class ServerRunner:
             except ValueError as e:
                 logger.warning("Invalid jvm_custom_flags for %s: %s", self.server_name, e)
 
-        base = [self.java_bin] + memory_flags + custom_flags
+        base = [self.java_bin] + memory_flags + list(_UTF8_IO_FLAGS) + custom_flags
         if forge_args_file:
             return base + [
                 "--enable-native-access=ALL-UNNAMED",
@@ -636,6 +645,10 @@ class ServerRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                # Matches _UTF8_IO_FLAGS. "replace": a stray byte (a user JVM
+                # flag overriding the encoding) must never kill a reader thread.
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 **self._popen_kwargs(),
             )
@@ -664,7 +677,9 @@ class ServerRunner:
                     pass
             
             try:
-                self.process.wait(timeout=10)
+                # Saving a large or modded world takes well over 10s; killing
+                # the JVM mid-save corrupts region files.
+                self.process.wait(timeout=AppConfig.SERVER_STOP_TIMEOUT)
             except subprocess.TimeoutExpired:
                 self.events.emit(ServerEvent.CONSOLE_LINE, "[System] Server unresponsive, force killing...")
                 self.process.kill()
@@ -688,21 +703,27 @@ class ServerRunner:
             self.events.emit(ServerEvent.CONSOLE_LINE, f"[Error] Failed to send command: {e}")
 
     def _read_output(self):
-        if not self.process:
+        proc = self.process
+        if not proc:
             return
         start_time = time.time()
-        for line in self.process.stdout:
-            clean_line = ANSI_ESCAPE_RE.sub('', line).strip()
-            if clean_line:
-                with self._buffers_lock:
-                    self._console_buffer.append(clean_line)
-            self.events.emit(ServerEvent.CONSOLE_LINE, clean_line)
-            self._parse_player_count(clean_line)
-            if "Done (" in clean_line and "For help, type" in clean_line:
-                self.events.emit(ServerEvent.READY)
-        self.process.wait()
+        try:
+            for line in proc.stdout:
+                clean_line = ANSI_ESCAPE_RE.sub('', line).strip()
+                if clean_line:
+                    with self._buffers_lock:
+                        self._console_buffer.append(clean_line)
+                self.events.emit(ServerEvent.CONSOLE_LINE, clean_line)
+                self._parse_player_count(clean_line)
+                if "Done (" in clean_line and "For help, type" in clean_line:
+                    self.events.emit(ServerEvent.READY)
+        except (OSError, ValueError) as e:
+            # Whatever broke the pipe, the exit handling below must still run
+            # or `running` stays True forever.
+            logger.warning("Server output reader stopped: %s", e)
+        proc.wait()
         self._stderr_done.wait(timeout=2)
-        self.exit_code = self.process.returncode
+        self.exit_code = proc.returncode
         stderr_snapshot = self.get_stderr_snapshot()
         console_snapshot = self.get_console_snapshot()
         uptime = time.time() - start_time
@@ -716,7 +737,9 @@ class ServerRunner:
             "stderr": stderr_snapshot,
             "console": console_snapshot,
         })
-        self.process = None
+        # A subscriber may already have relaunched (watchdog): only clear our own.
+        if self.process is proc:
+            self.process = None
 
     def memory_usage_bytes(self) -> Optional[int]:
         """Resident memory of the server process plus its children (a Forge
@@ -743,13 +766,17 @@ class ServerRunner:
         if not self.process or not self.process.stderr:
             self._stderr_done.set()
             return
-        for line in self.process.stderr:
-            stripped = ANSI_ESCAPE_RE.sub('', line).strip()
-            if stripped:
-                with self._buffers_lock:
-                    self._stderr_buffer.append(stripped)
-                self.events.emit(ServerEvent.CONSOLE_LINE, f"[JVM] {stripped}")
-        self._stderr_done.set()
+        try:
+            for line in self.process.stderr:
+                stripped = ANSI_ESCAPE_RE.sub('', line).strip()
+                if stripped:
+                    with self._buffers_lock:
+                        self._stderr_buffer.append(stripped)
+                    self.events.emit(ServerEvent.CONSOLE_LINE, f"[JVM] {stripped}")
+        except (OSError, ValueError) as e:
+            logger.warning("Server stderr reader stopped: %s", e)
+        finally:
+            self._stderr_done.set()
 
     def get_stderr_tail(self, n: int) -> list:
         with self._buffers_lock:

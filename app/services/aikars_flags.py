@@ -34,9 +34,12 @@ def calculate_flags(ram_mb: int, java_major: int = 17) -> list:
     flags = [
         f"-Xms{ram_mb}M",
         f"-Xmx{ram_mb}M",
-        "--add-modules=jdk.incubator.vector",
-        "-XX:+UseG1GC",
     ]
+    # The incubator vector module only exists from Java 16; Java 8 rejects
+    # --add-modules outright and the JVM never starts.
+    if java_major >= 16:
+        flags.append("--add-modules=jdk.incubator.vector")
+    flags.append("-XX:+UseG1GC")
     if java_major < 26:
         flags.append("-XX:+ParallelRefProcEnabled")
         
