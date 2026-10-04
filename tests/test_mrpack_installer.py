@@ -141,3 +141,69 @@ class TestInstallMrpack:
         bad_path.write_text("not a zip", encoding="utf-8")
         with pytest.raises(ValueError, match="Not a valid ZIP"):
             install_mrpack(str(bad_path), "myserver")
+
+
+class TestUntrustedPack:
+    """A .mrpack is untrusted input."""
+
+    def _install(self, tmp_path, monkeypatch, manifest, extra=None):
+        import app.services.mrpack_installer as mod
+        servers = tmp_path / "servers"
+        (servers / "srv").mkdir(parents=True)
+        monkeypatch.setattr(mod, "SERVERS_DIR", str(servers))
+        pack = tmp_path / "pack.mrpack"
+        with zipfile.ZipFile(pack, "w") as zf:
+            zf.writestr("modrinth.index.json", json.dumps(manifest))
+            for name, content in (extra or {}).items():
+                zf.writestr(name, content)
+        calls = []
+
+        def fake_download(url, dest, expected_sha1=None):
+            calls.append(url)
+            with open(dest, "wb") as f:
+                f.write(b"jar")
+            return True, dest, None
+        monkeypatch.setattr(mod, "download_with_verification", fake_download)
+        return install_mrpack(str(pack), "srv"), calls, servers / "srv"
+
+    def test_only_spec_hosts_over_https_are_downloaded(self, tmp_path, monkeypatch):
+        files = [
+            {"path": "mods/ok.jar", "downloads": ["https://cdn.modrinth.com/data/x/ok.jar"], "hashes": {"sha1": "a" * 40}},
+            {"path": "mods/evil.jar", "downloads": ["https://evil.example/x.jar"], "hashes": {"sha1": "a" * 40}},
+            {"path": "mods/plain.jar", "downloads": ["http://cdn.modrinth.com/x.jar"], "hashes": {"sha1": "a" * 40}},
+            {"path": "mods/local.jar", "downloads": ["file:///C:/Windows/win.ini"], "hashes": {"sha1": "a" * 40}},
+        ]
+        summary, calls, server = self._install(tmp_path, monkeypatch, _fabric_manifest(files=files))
+        assert calls == ["https://cdn.modrinth.com/data/x/ok.jar"]
+        assert summary["installed"] == 1 and summary["failed"] == 3
+        assert sorted(p.name for p in (server / "mods").iterdir()) == ["ok.jar"]
+
+    def test_entry_without_hash_is_not_installed(self, tmp_path, monkeypatch):
+        files = [{"path": "mods/nohash.jar", "downloads": ["https://cdn.modrinth.com/x.jar"]}]
+        summary, calls, _server = self._install(tmp_path, monkeypatch, _fabric_manifest(files=files))
+        assert calls == [] and summary["failed"] == 1
+
+    def test_null_env_and_junk_entries_do_not_abort_the_install(self, tmp_path, monkeypatch):
+        files = [
+            {"path": "mods/a.jar", "downloads": ["https://cdn.modrinth.com/a.jar"], "hashes": {"sha1": "a" * 40},
+             "env": None},
+            "junk",
+        ]
+        summary, _calls, _server = self._install(tmp_path, monkeypatch, _fabric_manifest(files=files))
+        assert summary == {"installed": 1, "skipped_client": 0, "failed": 1}
+
+    def test_server_overrides_win_over_overrides(self, tmp_path, monkeypatch):
+        extra = {
+            "overrides/config/a.toml": "general",
+            "server-overrides/config/a.toml": "server",
+            "server-overrides/config/b.toml": "server-only",
+            "client-overrides/options.txt": "client",
+        }
+        _summary, _calls, server = self._install(tmp_path, monkeypatch, _fabric_manifest(), extra)
+        assert (server / "config" / "a.toml").read_text() == "server"
+        assert (server / "config" / "b.toml").read_text() == "server-only"
+        assert not (server / "options.txt").exists()
+
+    def test_non_list_files_is_rejected(self):
+        with pytest.raises(ValueError, match="not a list"):
+            _validate_manifest({"formatVersion": 1, "files": {}})

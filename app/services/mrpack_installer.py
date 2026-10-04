@@ -11,8 +11,10 @@ Format spec: https://support.modrinth.com/en/articles/8802351-modrinth-modpack-f
 import json
 import logging
 import os
+import shutil
 import zipfile
 from typing import Callable, Optional
+from urllib.parse import urlparse
 
 from app.core.constants import SERVERS_DIR
 from app.services.sha1_validator import download_with_verification
@@ -29,6 +31,13 @@ _LOADER_DEPENDENCY_MAP = {
 
 # Engines that can actually load mods from a mods/ folder
 _MOD_CAPABLE_ENGINES = {"fabric", "forge"}
+
+
+# Hosts the mrpack specification allows files to be downloaded from.
+_ALLOWED_DOWNLOAD_HOSTS = {"cdn.modrinth.com", "github.com", "raw.githubusercontent.com", "gitlab.com"}
+# Applied in this order on a server: the general overrides first, then the
+# server-only ones on top (client-overrides/ is never used here).
+_OVERRIDE_FOLDERS = ("overrides/", "server-overrides/")
 
 
 class MrpackCompatibilityError(ValueError):
@@ -106,7 +115,10 @@ def install_mrpack(
 
         # 3. Download mod files (skip client-only entries per mrpack spec)
         for i, entry in enumerate(files_list):
-            env_server = entry.get("env", {}).get("server")
+            if not isinstance(entry, dict):
+                summary["failed"] += 1
+                continue
+            env_server = (entry.get("env") or {}).get("server")
             if env_server == "unsupported":
                 logger.info("mrpack: skipping client-only file %s", entry.get("path", "?"))
                 summary["skipped_client"] += 1
@@ -118,10 +130,11 @@ def install_mrpack(
                 summary["failed"] += 1
 
         # 4. Copy overrides into server dir
-        overrides_prefix = "overrides/"
-        override_files = [n for n in zf.namelist() if n.startswith(overrides_prefix) and not n.endswith("/")]
-        if override_files:
-            _progress(f"Copying {len(override_files)} override file(s)…")
+        for overrides_prefix in _OVERRIDE_FOLDERS:
+            override_files = [n for n in zf.namelist() if n.startswith(overrides_prefix) and not n.endswith("/")]
+            if not override_files:
+                continue
+            _progress(f"Copying {len(override_files)} {overrides_prefix.rstrip('/')} file(s)…")
             for name in override_files:
                 rel = name[len(overrides_prefix):]
                 if not rel:
@@ -129,7 +142,7 @@ def install_mrpack(
                 dest = _safe_dest(server_dir, rel)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with zf.open(name) as src, open(dest, "wb") as dst:
-                    dst.write(src.read())
+                    shutil.copyfileobj(src, dst)
 
     _progress(
         f"Modpack installed — {summary['installed']} mods"
@@ -178,6 +191,20 @@ def _validate_manifest(manifest: dict):
         )
     if "files" not in manifest:
         raise ValueError("modrinth.index.json missing 'files' key.")
+    if not isinstance(manifest["files"], list):
+        raise ValueError("modrinth.index.json 'files' is not a list.")
+    if not isinstance(manifest.get("dependencies", {}), dict):
+        raise ValueError("modrinth.index.json 'dependencies' is not an object.")
+
+
+def _is_allowed_url(url) -> bool:
+    """https on a host the mrpack specification permits. A pack is untrusted
+    input: it must not make the app fetch from an arbitrary address."""
+    try:
+        parsed = urlparse(str(url))
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() in _ALLOWED_DOWNLOAD_HOSTS
 
 
 def _safe_dest(base_dir: str, rel_path: str) -> str:
@@ -191,14 +218,25 @@ def _safe_dest(base_dir: str, rel_path: str) -> str:
 
 def _download_entry(entry: dict, server_dir: str) -> bool:
     """Download one file entry from the manifest. Returns True on success."""
-    downloads = entry.get("downloads", [])
+    downloads = entry.get("downloads") or []
+    if not isinstance(downloads, list):
+        downloads = []
+    allowed = [url for url in downloads if _is_allowed_url(url)]
+    if len(allowed) != len(downloads):
+        logger.warning("mrpack entry %s: ignoring download URL(s) outside the allowed hosts",
+                       entry.get("path", "?"))
+    downloads = allowed
     if not downloads:
-        logger.warning("mrpack entry has no download URLs: %s", entry.get("path", "?"))
+        logger.warning("mrpack entry has no usable download URLs: %s", entry.get("path", "?"))
         return False
 
     # Modrinth uses paths like "mods/sodium-0.5.jar" or "plugins/luckperms.jar"
     path = entry.get("path", "") or "mods/unknown.jar"
-    sha1 = entry.get("hashes", {}).get("sha1")
+    sha1 = (entry.get("hashes") or {}).get("sha1")
+    if not sha1:
+        # Required by the format; without it the file cannot be verified.
+        logger.warning("mrpack entry has no sha1 hash, skipping: %s", path)
+        return False
 
     dest_path = _safe_dest(server_dir, path)
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)

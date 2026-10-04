@@ -11,7 +11,12 @@ from app.core.logic import get_server_meta
 logger = logging.getLogger(__name__)
 
 _EXCLUDED_DIRS = {"logs", "crash_reports"}
-_EXCLUDED_FILES_SUFFIXES = (".jar",)
+# The server engine is reinstalled on the target machine, so its jars stay
+# out of the pack: the ones in the server root and the two folders the
+# installers regenerate. Jars anywhere else (mods/, plugins/, datapacks) are
+# the server's content and must travel with it.
+_ENGINE_JAR_DIRS = {"libraries", "versions"}
+_PART_SUFFIX = ".part"
 _METADATA_STRIP_KEYS = {"crash_history", "required_java", "jdk_source", "port"}
 
 
@@ -27,23 +32,40 @@ def export_server(server_name: str, dest_path: str,
 
     meta = {k: v for k, v in get_server_meta(server_name).items() if k not in _METADATA_STRIP_KEYS}
 
-    with zipfile.ZipFile(dest_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("metadata.json", json.dumps(meta, indent=4))
+    # Written aside and renamed when complete: a failed export must not leave
+    # a truncated pack under the name the user chose.
+    part_path = f"{dest_path}{_PART_SUFFIX}"
+    try:
+        with zipfile.ZipFile(part_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("metadata.json", json.dumps(meta, indent=4))
 
-        for root, dirs, files in os.walk(server_dir):
-            rel_root = os.path.relpath(root, server_dir)
-            dirs[:] = [d for d in dirs if d not in _EXCLUDED_DIRS]
+            for root, dirs, files in os.walk(server_dir):
+                rel_root = os.path.relpath(root, server_dir)
+                dirs[:] = [d for d in dirs if d not in _EXCLUDED_DIRS]
+                top_level = rel_root.split(os.sep)[0]
+                engine_jars = rel_root == "." or top_level in _ENGINE_JAR_DIRS
 
-            for filename in files:
-                if filename == "metadata.json":
-                    continue
-                if filename.lower().endswith(_EXCLUDED_FILES_SUFFIXES):
-                    continue
-                abs_path = os.path.join(root, filename)
-                rel_path = os.path.join(rel_root, filename) if rel_root != "." else filename
-                if progress_callback:
-                    progress_callback(f"Archiving {rel_path}")
-                zf.write(abs_path, arcname=rel_path)
+                for filename in files:
+                    if rel_root == "." and filename == "metadata.json":
+                        continue
+                    if engine_jars and filename.lower().endswith(".jar"):
+                        continue
+                    abs_path = os.path.join(root, filename)
+                    rel_path = os.path.join(rel_root, filename) if rel_root != "." else filename
+                    if progress_callback:
+                        progress_callback(f"Archiving {rel_path}")
+                    try:
+                        zf.write(abs_path, arcname=rel_path)
+                    except PermissionError:
+                        # session.lock and friends, held by a running server.
+                        logger.warning("Export of %s: skipped locked file %s", server_name, rel_path)
+        os.replace(part_path, dest_path)
+    except BaseException:
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        raise
 
     return dest_path
 
@@ -60,7 +82,12 @@ def import_server(zbbpack_path: str, new_server_name: str,
     with zipfile.ZipFile(zbbpack_path, "r") as zf:
         if "metadata.json" not in zf.namelist():
             raise MigrationError("Archive missing metadata.json")
-        meta = json.loads(zf.read("metadata.json").decode("utf-8"))
+        try:
+            meta = json.loads(zf.read("metadata.json").decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise MigrationError(f"Archive metadata.json is not valid: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise MigrationError("Archive metadata.json is not valid")
 
         uncompressed_size = sum(zi.file_size for zi in zf.infolist())
         required_gb = (uncompressed_size / (2**30)) * 1.2
