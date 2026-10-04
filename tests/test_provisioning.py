@@ -103,6 +103,19 @@ class TestProvision:
         env.update_meta.assert_any_call("srv", {"required_java": 17})
         env.jdk.ensure_java.assert_not_called()
 
+    def test_wizard_ram_and_java_are_persisted(self, make_env):
+        env = make_env()
+        env.run(ram=8192, java_path="C:/java/bin/java.exe", auto_install_jdk=False)
+
+        env.update_meta.assert_any_call(
+            "srv", {"auto_install_jdk": False, "ram": 8192, "java_path": "C:/java/bin/java.exe"})
+
+    def test_auto_java_is_not_written(self, make_env):
+        env = make_env()
+        env.run(ram=4096, java_path="auto")
+
+        env.update_meta.assert_any_call("srv", {"ram": 4096})
+
     def test_progress_never_moves_backwards(self, make_env):
         env = make_env(java_cached=False, bytecode_java=21)
         env.run(icon_path="icon.png")

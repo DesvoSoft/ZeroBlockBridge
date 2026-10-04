@@ -169,8 +169,19 @@ class ServerProvisioner:
         port = int(port_str) if port_str and str(port_str).isdigit() else self._get_server_port(name)
         pre_boot_scaffold(self._server_dir(name), port=port, eula_accepted=True, config=config)
         self._log("[System] Environment ready (eula.txt, server.properties, directories).")
+        meta = {}
         if "auto_install_jdk" in config:
-            logic.update_server_meta(name, {"auto_install_jdk": config["auto_install_jdk"]})
+            meta["auto_install_jdk"] = config["auto_install_jdk"]
+        # The wizard's Resources step: without these the server silently ran
+        # with the 2048 MB / auto-Java defaults written at download time.
+        try:
+            meta["ram"] = int(config["ram"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        if config.get("java_path") and config["java_path"] != "auto":
+            meta["java_path"] = config["java_path"]
+        if meta:
+            logic.update_server_meta(name, meta)
 
     def _resolve_and_install_java(self, config: dict, progress: ProgressFn) -> int:
         from app.services.java_detector import get_required_java
