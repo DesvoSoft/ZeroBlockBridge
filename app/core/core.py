@@ -391,8 +391,8 @@ class ZBBManager:
     def stop_server(self) -> None:
         self.server_orchestrator.stop_server()
 
-    def send_command(self, cmd: str) -> None:
-        self.server_orchestrator.send_command(cmd)
+    def send_command(self, cmd: str) -> bool:
+        return self.server_orchestrator.send_command(cmd)
 
     def is_running(self) -> bool:
         return self.server_orchestrator.is_running()

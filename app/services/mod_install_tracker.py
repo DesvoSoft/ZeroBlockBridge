@@ -40,9 +40,9 @@ def record_install(server_name: str, slug: str, filename: str) -> None:
         return
     with _lock_for(server_name):
         path = _metadata_path(server_name)
-        data = _read(path)
-        data[slug] = filename
         try:
+            data = _read_strict(path)
+            data[slug] = filename
             atomic_write_json(path, data, indent=2)
         except OSError as exc:
             logger.warning("Failed to record install metadata for %s: %s", slug, exc)
@@ -59,11 +59,11 @@ def get_installed_filename(server_name: str, slug: str) -> str:
 def remove_install(server_name: str, slug: str) -> None:
     with _lock_for(server_name):
         path = _metadata_path(server_name)
-        data = _read(path)
-        if slug not in data:
-            return
-        del data[slug]
         try:
+            data = _read_strict(path)
+            if slug not in data:
+                return
+            del data[slug]
             atomic_write_json(path, data, indent=2)
         except OSError as exc:
             logger.warning("Failed to remove install metadata for %s: %s", slug, exc)
@@ -77,12 +77,24 @@ def remove_install_by_filename(server_name: str, filename: str) -> None:
     remove_install(server_name, slug)
 
 
-def _read(path: Path) -> dict:
+def _read_strict(path: Path) -> dict:
+    """Slug -> filename map; {} when missing or not a JSON object. Raises
+    OSError when the file exists but cannot be read right now, so a
+    read-modify-write never replaces it with a near-empty map."""
     if not path.exists():
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        logger.warning("Corrupt install metadata at %s, starting over: %s", path, exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read(path: Path) -> dict:
+    try:
+        return _read_strict(path)
+    except OSError as exc:
         logger.warning("Failed to read install metadata at %s: %s", path, exc)
         return {}

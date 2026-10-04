@@ -26,6 +26,9 @@ class SettingsManager:
         self._dirty = False
         self._timer = None
         self._settings_lock = threading.Lock()
+        # True when the file existed but could not be read at load time: it
+        # must not be overwritten with defaults + whatever was set since.
+        self._load_failed = False
 
     def _get_defaults(self) -> dict:
         # Local import: settings_manager must stay importable without
@@ -47,13 +50,21 @@ class SettingsManager:
         with self._settings_lock:
             if self._settings is not None:
                 return
-            self._settings = self._get_defaults()
+            settings = self._get_defaults()
             if os.path.exists(self._settings_path):
                 try:
-                    with open(self._settings_path, "r", encoding="utf-8") as f:
-                        self._settings.update(json.load(f))
-                except Exception as e:
-                    logger.error("Error loading settings: %s", e)
+                    with open(self._settings_path, "r", encoding="utf-8-sig") as f:
+                        stored = json.load(f)
+                    if isinstance(stored, dict):
+                        settings.update(stored)
+                    else:
+                        logger.error("Settings file has an unexpected shape; using defaults")
+                except json.JSONDecodeError as e:
+                    logger.error("Settings file is corrupt, using defaults: %s", e)
+                except OSError as e:
+                    logger.error("Settings file unreadable; changes will not be saved this session: %s", e)
+                    self._load_failed = True
+            self._settings = settings
 
     def set_config_dir(self, config_dir: str):
         with self._settings_lock:
@@ -77,7 +88,7 @@ class SettingsManager:
 
     def _flush(self):
         with self._settings_lock:
-            if not self._dirty:
+            if not self._dirty or self._load_failed:
                 return
             try:
                 atomic_write_json(self._settings_path, self._settings)

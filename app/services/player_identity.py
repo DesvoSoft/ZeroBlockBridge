@@ -46,7 +46,9 @@ class PlayerIdentity:
 
 
 def is_valid_player_name(name: str) -> bool:
-    return bool(_JAVA_NAME_RE.match(name) or _BEDROCK_NAME_RE.match(name))
+    # fullmatch: "$" in match() also accepts a trailing newline, which would
+    # then reach a console command.
+    return bool(isinstance(name, str) and (_JAVA_NAME_RE.fullmatch(name) or _BEDROCK_NAME_RE.fullmatch(name)))
 
 
 def offline_uuid(name: str) -> str:

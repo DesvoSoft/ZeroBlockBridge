@@ -119,16 +119,20 @@ class ServerOrchestrator:
         runner = self.manager.server_runner
         return runner.memory_usage_bytes() if runner is not None else None
 
-    def send_command(self, cmd: str) -> None:
-        if self.manager.server_runner and self.manager.server_runner.running:
-            safe, reason = is_safe_command(cmd)
-            if not safe:
-                logger.warning("Blocked unsafe command: %r - Reason: %s", cmd, reason)
-                message = describe_blocked(cmd, reason)
-                self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[Security] {message}")
-                self.manager.events.emit(ServerEvent.NOTIFICATION, {"msg": message, "type": "warning"})
-                return
-            self.manager.server_runner.send_command(cmd)
+    def send_command(self, cmd: str) -> bool:
+        """True when the command was handed to the running server."""
+        runner = self.manager.server_runner
+        if not (runner and runner.running):
+            return False
+        safe, reason = is_safe_command(cmd)
+        if not safe:
+            logger.warning("Blocked unsafe command: %r - Reason: %s", cmd, reason)
+            message = describe_blocked(cmd, reason)
+            self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[Security] {message}")
+            self.manager.events.emit(ServerEvent.NOTIFICATION, {"msg": message, "type": "warning"})
+            return False
+        runner.send_command(cmd)
+        return True
 
 
 class TunnelOrchestrator:

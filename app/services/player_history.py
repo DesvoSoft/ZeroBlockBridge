@@ -32,17 +32,30 @@ def history_path(server_name: str) -> str:
     return os.path.join(SERVERS_DIR, server_name, HISTORY_FILE)
 
 
-def load_history(server_name: str) -> dict:
+def _read_history(server_name: str) -> tuple[dict, bool]:
+    """(records, readable). `readable` is False only when the file exists
+    but cannot be read right now (a lock): saving then would replace the
+    whole history with this session's records."""
     path = history_path(server_name)
     if not os.path.exists(path):
-        return {}
+        return {}, True
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Failed to read player history for %s: %s", server_name, exc)
-        return {}
-    return data if isinstance(data, dict) else {}
+    except OSError as exc:
+        logger.warning("Player history for %s is unreadable right now: %s", server_name, exc)
+        return {}, False
+    except json.JSONDecodeError as exc:
+        logger.warning("Player history for %s is corrupt, starting over: %s", server_name, exc)
+        return {}, True
+    if not isinstance(data, dict):
+        return {}, True
+    # Hand-edited files: keep only well-formed records.
+    return {name: record for name, record in data.items() if isinstance(record, dict)}, True
+
+
+def load_history(server_name: str) -> dict:
+    return _read_history(server_name)[0]
 
 
 class PlayerHistory:
@@ -51,7 +64,7 @@ class PlayerHistory:
 
     def __init__(self, server_name: str):
         self.server_name = server_name
-        self.records = load_history(server_name)
+        self.records, self._readable = _read_history(server_name)
         self._open: dict[str, datetime.datetime] = {}
 
     def join(self, name: str, now: datetime.datetime) -> None:
@@ -66,13 +79,33 @@ class PlayerHistory:
             return
         record["last_seen"] = _iso(now)
         if started is not None:
-            record["playtime_seconds"] = int(record.get("playtime_seconds", 0) + (now - started).total_seconds())
+            # max(0): a clock change (DST fall-back) must not subtract playtime.
+            elapsed = max(0.0, (now - started).total_seconds())
+            record["playtime_seconds"] = int(record.get("playtime_seconds", 0) + elapsed)
 
     def leave_all(self, now: datetime.datetime) -> None:
         for name in list(self._open):
             self.leave(name, now)
 
+    def _merge_stored(self) -> bool:
+        """The file was locked when this session started: read it now and
+        fold the stored records under this session's. False while still locked."""
+        stored, readable = _read_history(self.server_name)
+        if not readable:
+            return False
+        for name, old in stored.items():
+            new = self.records.get(name)
+            if new is None:
+                self.records[name] = old
+                continue
+            new["first_seen"] = old.get("first_seen") or new.get("first_seen")
+            new["playtime_seconds"] = int(new.get("playtime_seconds", 0)) + int(old.get("playtime_seconds", 0) or 0)
+        self._readable = True
+        return True
+
     def save(self) -> None:
+        if not self._readable and not self._merge_stored():
+            return
         try:
             atomic_write_json(history_path(self.server_name), self.records, indent=2)
         except OSError as exc:

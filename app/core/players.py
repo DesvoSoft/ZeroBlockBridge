@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.core.constants import BANNED_PLAYERS_FILE, OPS_FILE, WHITELIST_FILE
-from app.services.player_files import add_entry, load_json_list, remove_entry
+from app.services.player_files import PlayerFileError, add_entry, load_json_list, remove_entry
 from app.services.player_history import load_history
 from app.services.player_identity import (
     PlayerLookupError, is_valid_player_name, load_usercache, resolve_player,
@@ -117,8 +117,22 @@ class PlayerOrchestrator:
         return None
 
     def _command(self, command: str, message: str) -> PlayerResult:
-        self.manager.send_command(command)
+        # False when the server stopped meanwhile or the sanitizer blocked it:
+        # reporting success for a command that never ran hides the failure.
+        if self.manager.send_command(command) is False:
+            return PlayerResult(False, "The server did not accept the command. Is it still running?")
         return PlayerResult(True, message)
+
+    @staticmethod
+    def _edit_file(action, *args) -> Optional[PlayerResult]:
+        """Run add_entry/remove_entry; an error result when the player file
+        could not be read or written (it is then left untouched)."""
+        try:
+            action(*args)
+        except (PlayerFileError, OSError) as exc:
+            logger.warning("Player file update failed: %s", exc)
+            return PlayerResult(False, f"{exc} The file was left unchanged.")
+        return None
 
     def _resolve(self, server_name: str, name: str):
         return resolve_player(server_name, name, self.online_mode(server_name))
@@ -140,13 +154,20 @@ class PlayerOrchestrator:
             ident = self._resolve(server_name, name)
         except PlayerLookupError as exc:
             return PlayerResult(False, str(exc))
-        add_entry(server_name, WHITELIST_FILE, {"uuid": ident.uuid, "name": ident.name})
+        if error := self._edit_file(add_entry, server_name, WHITELIST_FILE, {"uuid": ident.uuid, "name": ident.name}):
+            return error
         return PlayerResult(True, f"Added {ident.name} to the whitelist.")
 
     def whitelist_remove(self, server_name: str, name: str) -> PlayerResult:
+        name = name.strip()
         if self.is_live(server_name):
+            # Only names that are sent to the console need to be valid; a
+            # stopped server's file may hold any legacy entry to clean up.
+            if error := self._check_name(name):
+                return error
             return self._command(f"whitelist remove {name}", f"Removed {name} from the whitelist.")
-        remove_entry(server_name, WHITELIST_FILE, name)
+        if error := self._edit_file(remove_entry, server_name, WHITELIST_FILE, name):
+            return error
         return PlayerResult(True, f"Removed {name} from the whitelist.")
 
     def op(self, server_name: str, name: str, level: int) -> PlayerResult:
@@ -166,15 +187,20 @@ class PlayerOrchestrator:
             ident = self._resolve(server_name, name)
         except PlayerLookupError as exc:
             return PlayerResult(False, str(exc))
-        add_entry(server_name, OPS_FILE, {
+        if error := self._edit_file(add_entry, server_name, OPS_FILE, {
             "uuid": ident.uuid, "name": ident.name, "level": level, "bypassesPlayerLimit": False,
-        })
+        }):
+            return error
         return PlayerResult(True, f"Made {ident.name} an operator (level {level}).")
 
     def deop(self, server_name: str, name: str) -> PlayerResult:
+        name = name.strip()
         if self.is_live(server_name):
+            if error := self._check_name(name):
+                return error
             return self._command(f"deop {name}", f"{name} is no longer an operator.")
-        remove_entry(server_name, OPS_FILE, name)
+        if error := self._edit_file(remove_entry, server_name, OPS_FILE, name):
+            return error
         return PlayerResult(True, f"{name} is no longer an operator.")
 
     def ban(self, server_name: str, name: str, reason: str = "") -> PlayerResult:
@@ -189,24 +215,31 @@ class PlayerOrchestrator:
             ident = self._resolve(server_name, name)
         except PlayerLookupError as exc:
             return PlayerResult(False, str(exc))
-        add_entry(server_name, BANNED_PLAYERS_FILE, {
+        if error := self._edit_file(add_entry, server_name, BANNED_PLAYERS_FILE, {
             "uuid": ident.uuid, "name": ident.name,
             "created": datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"),
             "source": "Server", "expires": "forever",
             "reason": reason or "Banned by an operator.",
-        })
+        }):
+            return error
         return PlayerResult(True, f"Banned {ident.name}.")
 
     def pardon(self, server_name: str, name: str) -> PlayerResult:
+        name = name.strip()
         if self.is_live(server_name):
+            if error := self._check_name(name):
+                return error
             return self._command(f"pardon {name}", f"Unbanned {name}.")
-        remove_entry(server_name, BANNED_PLAYERS_FILE, name)
+        if error := self._edit_file(remove_entry, server_name, BANNED_PLAYERS_FILE, name):
+            return error
         return PlayerResult(True, f"Unbanned {name}.")
 
     def kick(self, server_name: str, name: str, reason: str = "") -> PlayerResult:
-        reason = " ".join(reason.split())
+        name, reason = name.strip(), " ".join(reason.split())
         if not self.is_live(server_name):
             return PlayerResult(False, "The server isn't running.")
+        if error := self._check_name(name):
+            return error
         if not _REASON_RE.match(reason):
             return PlayerResult(False, "Use letters, numbers and basic punctuation in the reason (max 100).")
         return self._command(f"kick {name} {reason}".rstrip(), f"Kicked {name}.")
