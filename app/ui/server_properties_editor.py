@@ -721,6 +721,8 @@ class ServerPropertiesEditor(ZBBToplevel):
                 widget.select()
             widget.pack(anchor="e", pady=0)
         elif widget_type == "dropdown":
+            # Minecraft writes "minecraft\:normal" (escaped colon).
+            val = str(val).replace("\\:", ":")
             if val and val not in options:
                 # A value outside the usual choices (legacy numeric gamemode,
                 # a datapack world type) stays selectable instead of being

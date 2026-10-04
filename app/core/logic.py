@@ -17,7 +17,7 @@ from collections import deque
 from typing import Optional, Callable, Any
 
 from app.core.app_config import AppConfig
-from app.core.constants import APP_CONFIG_PATH, SERVERS_DIR, VANILLA_MANIFEST_URL, subprocess_flags, ANSI_ESCAPE_RE
+from app.core.constants import APP_CONFIG_PATH, SERVERS_DIR, VANILLA_MANIFEST_URL, subprocess_flags, ANSI_ESCAPE_RE, atomic_write_json
 from app.core.server_events import ServerEvent
 from app.core.version_manager import VersionManager
 from app.services.java_detector import probe_java
@@ -56,6 +56,16 @@ class ServerStartError(Exception):
     any STARTING state — start() used to just log+return on these paths,
     leaving ZBBManager stuck in STARTING forever."""
 
+def _quarantine_corrupt(path: str) -> None:
+    """Move an unparseable JSON file aside so the next write starts clean
+    instead of failing forever, and the bad copy stays available."""
+    try:
+        os.replace(path, f"{path}.corrupt")
+        logger.warning("Moved corrupt file aside: %s.corrupt", path)
+    except OSError as e:
+        logger.warning("Could not move corrupt file %s aside: %s", path, e)
+
+
 def load_config() -> dict:
     """Loads the configuration from config.json."""
     default_config = {
@@ -69,27 +79,58 @@ def load_config() -> dict:
     if not os.path.exists(APP_CONFIG_PATH):
         save_config(default_config)
         return default_config
-    
+
     try:
         with open(APP_CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
+            data = json.load(f)
+    except OSError as e:
+        # A transient lock (antivirus, OneDrive sync) is not corruption: use
+        # defaults for this call and leave the file alone.
+        logger.warning("Config file unreadable (%s). Using defaults for now.", e)
+        return default_config
+    except json.JSONDecodeError:
         logger.warning("Config file corrupted. Resetting to defaults.")
+        _quarantine_corrupt(str(APP_CONFIG_PATH))
         save_config(default_config)
         return default_config
+    if not isinstance(data, dict):
+        logger.warning("Config file has an unexpected shape. Using defaults.")
+        return default_config
+    return data
+
 
 def save_config(config: dict) -> None:
     """Saves the configuration to config.json."""
-    APP_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(APP_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=4)
+    atomic_write_json(APP_CONFIG_PATH, config)
+
 
 _meta_lock = threading.Lock()
 _meta_cache: dict[str, dict] = {}
 
+
 def invalidate_meta_cache(server_name: str) -> None:
     with _meta_lock:
         _meta_cache.pop(server_name, None)
+
+
+def _read_meta_file(meta_path: str) -> dict:
+    """metadata.json as a dict; {} when missing. Raises OSError when the file
+    cannot be read right now. A corrupt file is moved aside and reads as {}."""
+    if not os.path.exists(meta_path):
+        return {}
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        logger.error("Corrupt metadata %s: %s", meta_path, e)
+        _quarantine_corrupt(meta_path)
+        return {}
+    if not isinstance(data, dict):
+        logger.error("Unexpected metadata shape in %s", meta_path)
+        _quarantine_corrupt(meta_path)
+        return {}
+    return data
+
 
 def get_server_meta(server_name: str) -> dict:
     """Centralized reader for server metadata.json with write-through cache.
@@ -104,39 +145,44 @@ def get_server_meta(server_name: str) -> dict:
     with _meta_lock:
         if server_name in _meta_cache:
             return copy.deepcopy(_meta_cache[server_name])
-        if not os.path.exists(meta_path):
-            return {}
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                data: dict = json.load(f)
-                _meta_cache[server_name] = data
-                return copy.deepcopy(data)
-        except (json.JSONDecodeError, OSError) as e:
+            data = _read_meta_file(meta_path)
+        except OSError as e:
             logger.error("Failed to load metadata for %s: %s", server_name, e)
             return {}
+        if data:
+            _meta_cache[server_name] = data
+        return copy.deepcopy(data)
+
 
 def set_server_meta(server_name: str, key: str, value: Any) -> bool:
     """Centralized writer for server metadata.json."""
     return update_server_meta(server_name, {key: value})
 
+
 def update_server_meta(server_name: str, updates: dict) -> bool:
     """Atomic multi-key update for server metadata.json with write-through cache."""
     meta_path = os.path.join(SERVERS_DIR, server_name, "metadata.json")
     with _meta_lock:
+        if not os.path.isdir(os.path.dirname(meta_path)):
+            # A late write for a server deleted meanwhile must not bring its
+            # folder back.
+            logger.error("Failed to update metadata for %s: server folder is gone", server_name)
+            _meta_cache.pop(server_name, None)
+            return False
         try:
             if server_name in _meta_cache:
                 meta = _meta_cache[server_name].copy()
-            elif os.path.exists(meta_path):
-                with open(meta_path, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
             else:
-                meta = {}
-            meta.update(updates)
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(meta, f, indent=4)
+                meta = _read_meta_file(meta_path)
+            # Deep copy: the cache must not alias objects the caller keeps.
+            meta.update(copy.deepcopy(updates))
+            # Temp file + rename: a kill or power loss mid-write used to
+            # truncate the file, losing RAM, schedule and backup settings.
+            atomic_write_json(meta_path, meta)
             _meta_cache[server_name] = meta
             return True
-        except (OSError, json.JSONDecodeError) as e:
+        except OSError as e:
             logger.error("Failed to update metadata for %s: %s", server_name, e)
             return False
 

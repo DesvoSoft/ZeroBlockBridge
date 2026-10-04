@@ -175,10 +175,49 @@ class TestServerMeta:
             assert meta["version"] == "1.21"
 
     def test_set_server_meta_io_error_returns_false(self):
+        os.makedirs(os.path.join(self.tmpdir, "test_server"))
         with patch("app.core.logic.SERVERS_DIR", self.tmpdir):
-            with patch("builtins.open", side_effect=OSError("Permission denied")):
+            with patch("app.core.logic.atomic_write_json", side_effect=OSError("Permission denied")):
                 result = set_server_meta("test_server", "ram", 2048)
                 assert result is False
+
+    def test_write_for_a_deleted_server_does_not_recreate_its_folder(self):
+        with patch("app.core.logic.SERVERS_DIR", self.tmpdir):
+            assert set_server_meta("gone", "ram", 2048) is False
+        assert not os.path.exists(os.path.join(self.tmpdir, "gone"))
+
+    def test_corrupt_metadata_is_set_aside_and_writes_work_again(self):
+        server_dir = os.path.join(self.tmpdir, "test_server")
+        os.makedirs(server_dir)
+        meta_path = os.path.join(server_dir, "metadata.json")
+        with open(meta_path, "w", encoding="utf-8") as f:
+            f.write('{"ram": 40')  # truncated by a kill mid-write
+        with patch("app.core.logic.SERVERS_DIR", self.tmpdir):
+            assert set_server_meta("test_server", "ram", 4096) is True
+            assert get_server_meta("test_server") == {"ram": 4096}
+        assert os.path.exists(meta_path + ".corrupt")
+        with open(meta_path, encoding="utf-8") as f:
+            assert json.load(f) == {"ram": 4096}
+
+    def test_failed_write_keeps_the_previous_file_intact(self):
+        server_dir = os.path.join(self.tmpdir, "test_server")
+        os.makedirs(server_dir)
+        meta_path = os.path.join(server_dir, "metadata.json")
+        with patch("app.core.logic.SERVERS_DIR", self.tmpdir):
+            set_server_meta("test_server", "ram", 2048)
+            with patch("app.core.constants.json.dump", side_effect=OSError("disk full")):
+                assert set_server_meta("test_server", "ram", 8192) is False
+        with open(meta_path, encoding="utf-8") as f:
+            assert json.load(f) == {"ram": 2048}
+        assert [n for n in os.listdir(server_dir) if n.startswith(".tmp_")] == []
+
+    def test_cache_does_not_alias_the_callers_objects(self):
+        os.makedirs(os.path.join(self.tmpdir, "test_server"))
+        with patch("app.core.logic.SERVERS_DIR", self.tmpdir):
+            schedule = {"type": "interval", "interval_hours": 6}
+            update_server_meta("test_server", {"scheduler": schedule})
+            schedule["interval_hours"] = 0
+            assert get_server_meta("test_server")["scheduler"]["interval_hours"] == 6
 
 
 class TestSchedulerGetStatus:
