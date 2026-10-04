@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -433,14 +434,11 @@ class ModrinthClient:
             if not os.path.isfile(fpath) or not fname.endswith(".jar"):
                 continue
             try:
-                sha1 = hashlib.sha1()
-                with open(fpath, "rb") as fp:
-                    for chunk in iter(lambda: fp.read(8192), b""):
-                        sha1.update(chunk)
+                digest = file_sha1(fpath)
             except OSError as e:
                 logger.warning("Skipping %s (could not read for hashing): %s", fname, e)
                 continue
-            hashes[sha1.hexdigest()] = fname
+            hashes[digest] = fname
 
         if not hashes:
             return []
@@ -505,6 +503,36 @@ class ModrinthClient:
         return True
 
 
+def _normalize_id(value: str) -> str:
+    return str(value).strip().lower().replace("_", "-")
+
+
+# path -> (size, mtime_ns, sha1). Jars rarely change between update checks,
+# and re-hashing a whole mods folder on every check is the slow part.
+_sha1_cache: dict = {}
+_sha1_cache_lock = threading.Lock()
+
+
+def file_sha1(path: str) -> str:
+    """SHA1 of a file, cached until its size or modification time changes."""
+    stat = os.stat(path)
+    key = (stat.st_size, stat.st_mtime_ns)
+    with _sha1_cache_lock:
+        cached = _sha1_cache.get(path)
+    if cached and cached[0] == key:
+        return cached[1]
+    sha1 = hashlib.sha1()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            sha1.update(chunk)
+    digest = sha1.hexdigest()
+    with _sha1_cache_lock:
+        if len(_sha1_cache) > 2000:
+            _sha1_cache.clear()
+        _sha1_cache[path] = (key, digest)
+    return digest
+
+
 def install_missing_mods(
     client: "ModrinthClient",
     missing_mod_ids: List[str],
@@ -524,11 +552,15 @@ def install_missing_mods(
         slug = mod_id_resolver.resolve_slug(mod_id)
         if not slug:
             try:
-                hits = client.search(mod_id, mc_version=mc_version, loader=loader, limit=1).get("hits", [])
+                hits = client.search(mod_id, mc_version=mc_version, loader=loader, limit=5).get("hits", [])
             except ModrinthException as exc:
                 logger.warning("Search fallback failed for %s: %s", mod_id, exc)
                 hits = []
-            slug = hits[0]["slug"] if hits else None
+            # Only an exact slug match: taking the first search hit dropped
+            # an unrelated jar into mods/ whenever the id was not a slug.
+            wanted = _normalize_id(mod_id)
+            slug = next((hit["slug"] for hit in hits
+                         if isinstance(hit, dict) and _normalize_id(hit.get("slug", "")) == wanted), None)
 
         if not slug:
             result["unresolved"].append(mod_id)

@@ -32,14 +32,25 @@ def test_all_resolved_and_installed_with_dedup(mock_record):
 @patch("app.services.modrinth.mod_install_tracker.record_install")
 def test_search_fallback_success(mock_record):
     client = _make_client()
-    client.search.return_value = {"hits": [{"slug": "some-mod"}]}
+    client.search.return_value = {"hits": [{"slug": "unrelated"}, {"slug": "some-mod"}]}
     client.get_versions.return_value = [{"id": "v1"}]
     client.download_mod.return_value = "/servers/TEST/mods/some-mod.jar"
 
+    # Mod ids use "_" where Modrinth slugs use "-".
+    result = install_missing_mods(client, ["some_mod"], "TEST", "1.20.1", "fabric")
+
+    assert result["installed"] == ["some_mod -> some-mod.jar"]
+    client.search.assert_called_once()
+
+
+def test_search_fallback_never_installs_a_fuzzy_match():
+    client = _make_client()
+    client.search.return_value = {"hits": [{"slug": "some-other-popular-mod"}]}
+
     result = install_missing_mods(client, ["totally-unknown-id"], "TEST", "1.20.1", "fabric")
 
-    assert result["installed"] == ["totally-unknown-id -> some-mod.jar"]
-    client.search.assert_called_once()
+    assert result["unresolved"] == ["totally-unknown-id"]
+    client.download_mod.assert_not_called()
 
 
 def test_search_fallback_no_hits_is_unresolved():

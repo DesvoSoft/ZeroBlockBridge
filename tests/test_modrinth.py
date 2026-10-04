@@ -273,13 +273,8 @@ class TestModrinthCheckUpdates:
     @patch("app.services.modrinth.os.path.isdir", return_value=True)
     @patch("app.services.modrinth.os.listdir", return_value=["test-mod.jar"])
     @patch("app.services.modrinth.os.path.isfile", return_value=True)
-    @patch("app.services.modrinth.hashlib.sha1")
+    @patch("app.services.modrinth.file_sha1", return_value="aaabbb")
     def test_check_updates_with_updates(self, mock_sha1, mock_isfile, mock_listdir, mock_isdir):
-        mock_hash = MagicMock()
-        mock_hash.hexdigest.return_value = "aaabbb"
-        mock_hash.update = MagicMock()
-        mock_sha1.return_value = mock_hash
-
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
@@ -317,3 +312,23 @@ class TestModrinthCheckUpdates:
                 results = client.check_updates("test_server", "1.20.1", "fabric")
 
         assert results == []
+
+
+class TestFileSha1Cache:
+    def test_hash_is_reused_until_the_file_changes(self, tmp_path):
+        import hashlib
+        import os
+        from unittest.mock import patch as _patch
+        from app.services import modrinth as mod
+
+        jar = tmp_path / "mod.jar"
+        jar.write_bytes(b"v1")
+        mod._sha1_cache.clear()
+        assert mod.file_sha1(str(jar)) == hashlib.sha1(b"v1").hexdigest()
+
+        with _patch("builtins.open", side_effect=AssertionError("re-hashed an unchanged file")):
+            assert mod.file_sha1(str(jar)) == hashlib.sha1(b"v1").hexdigest()
+
+        jar.write_bytes(b"version two")
+        os.utime(jar, ns=(1, 1))
+        assert mod.file_sha1(str(jar)) == hashlib.sha1(b"version two").hexdigest()

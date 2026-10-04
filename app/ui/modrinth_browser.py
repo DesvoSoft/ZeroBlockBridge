@@ -1570,6 +1570,17 @@ class ModrinthBrowser(ctk.CTkFrame):
             return
         try:
             os.remove(filepath)
+            # Untrack it as well (the bulk delete already did): a mod still
+            # listed in installed_mods.json keeps showing as "Installed" and
+            # is skipped when another mod needs it as a dependency.
+            ctx = self._resolve_server_context()
+            if ctx:
+                server_name = ctx[0]
+                slug = next((s for s in mod_install_tracker.get_installed_slugs(server_name)
+                             if mod_install_tracker.get_installed_filename(server_name, s) == fname), None)
+                mod_install_tracker.remove_install_by_filename(server_name, fname)
+                if slug:
+                    self._installed_slugs_cache.discard(slug)
             self._set_status(f"Deleted {fname}", kind="success")
             self._render_installed()  # refresh inline
         except OSError as exc:
@@ -1682,6 +1693,7 @@ class ModrinthBrowser(ctk.CTkFrame):
                         versions, title,
                         on_confirm=lambda v: self._do_install_version(
                             v, server_name, loader, title, slug, batch=batch, mc_version=mc_version),
+                        on_cancel=lambda: self._on_version_pick_cancelled(title, batch),
                     ))
             except Exception as exc:
                 logger.debug("Project fetch error: %s", exc)
@@ -1837,6 +1849,7 @@ class ModrinthBrowser(ctk.CTkFrame):
                     self.after(0, lambda: self._show_version_picker(
                         versions, title,
                         on_confirm=lambda v: self._do_install_modpack_version(v, server_name, title, batch=batch),
+                        on_cancel=lambda: self._on_version_pick_cancelled(title, batch),
                     ))
             except Exception as exc:
                 logger.debug("Modpack version fetch error: %s", exc)
@@ -1872,6 +1885,7 @@ class ModrinthBrowser(ctk.CTkFrame):
                 self.after(0, lambda: self._set_status(
                     f"Modpack {title}: {self._format_mrpack_summary(summary)}", kind="success"))
                 logger.info("Installed modpack %s to server %s", title, server_name)
+                self.after(0, self._refresh_installed_state)
                 self.after(0, lambda: self._note_batch_result(batch, ok=True))
             except MrpackCompatibilityError as exc:
                 self.after(0, lambda e=exc: self._set_status(f"Incompatible: {e}", kind="error"))
@@ -1886,7 +1900,13 @@ class ModrinthBrowser(ctk.CTkFrame):
 
         threading.Thread(target=_install, daemon=True).start()
 
-    def _show_version_picker(self, versions, title, on_confirm):
+    def _on_version_pick_cancelled(self, title, batch) -> None:
+        # Without this the status bar kept spinning on "Loading versions…"
+        # and a batch install never reached its "k/N done" end.
+        self._set_status(f"Install of {title} cancelled.")
+        self._note_batch_result(batch, ok=False)
+
+    def _show_version_picker(self, versions, title, on_confirm, on_cancel=None):
         dialog = ZBBToplevel(self)
         dialog.title(f"Choose Version — {title}")
         dialog.geometry("460x360")
@@ -1919,13 +1939,19 @@ class ModrinthBrowser(ctk.CTkFrame):
                     on_confirm(v)
                     break
 
+        def _on_cancel():
+            dialog.destroy()
+            if on_cancel:
+                on_cancel()
+
         btn_frame, _, _ = dialog_buttons(
-            dialog, "Install", _on_confirm, "Cancel", dialog.destroy,
+            dialog, "Install", _on_confirm, "Cancel", _on_cancel,
             primary_colors=(AppConfig.COLOR_MODRINTH_BRAND, AppConfig.COLOR_MODRINTH_BRAND_HOVER,
                             AppConfig.COLOR_TEXT_ON_BRIGHT),
             primary_width=110,
         )
         btn_frame.pack(fill="x", padx=12, pady=12)
+        dialog.protocol("WM_DELETE_WINDOW", _on_cancel)
 
     # ------------------------------------------------------------------
     # Optimizer bundle
@@ -1973,6 +1999,8 @@ class ModrinthBrowser(ctk.CTkFrame):
                 ))
             else:
                 self.after(0, lambda: self._set_status("Optimizer Bundle installed.", kind="success"))
+            # Installed count, tab badge and card states.
+            self.after(0, self._refresh_installed_state)
 
         threading.Thread(target=_run_opt, daemon=True).start()
 
@@ -1989,13 +2017,13 @@ class ModrinthBrowser(ctk.CTkFrame):
         self._set_status("Checking for updates…", busy=True)
 
         def _check():
+            # No trailing "Ready": it replaced "All mods are up to date" and
+            # the error message in the same loop turn, so neither was seen.
             try:
                 updates = self.client.check_updates(server_name, mc_version, loader)
                 self.after(0, lambda: self._show_updates_dialog(updates))
             except Exception as exc:
                 self.after(0, lambda e=exc: self._set_status(f"Update check failed: {e}", kind="error"))
-            finally:
-                self.after(0, lambda: self._set_status("Ready"))
 
         threading.Thread(target=_check, daemon=True).start()
 
@@ -2012,6 +2040,7 @@ class ModrinthBrowser(ctk.CTkFrame):
         dialog.grab_set()
 
         count = len(updates)
+        self._set_status(f"{count} update{'s' if count != 1 else ''} available.")
         header, _, _ = dialog_header(dialog, "Mod Updates", f"{count} update{'s' if count != 1 else ''} available")
         header.pack(fill="x", padx=16, pady=(14, 8))
         frame = ScrollableFrame(dialog, corner_radius=AppConfig.RADIUS_CARD)
