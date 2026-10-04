@@ -26,57 +26,80 @@ class ServerOrchestrator:
             return False
 
         with self.manager._start_lock:
-            if not self.manager.current_server:
-                return False
-
-            if self.manager.server_runner and self.manager.server_runner.running:
-                self.manager.events.emit(ServerEvent.CONSOLE_LINE, "[Error] A server is already running.")
-                return False
-
-            self.manager._stop_monitors()
-            self.manager.state = ServerState.STARTING
-
-            config = self.manager.get_config()
-            ram = config.get("ram_allocation", "2G")
-
-            server_dir = os.path.join(SERVERS_DIR, self.manager.current_server)
-            mc_version = "1.20.1"
-            java_path = "auto"
-            use_aikars = True
-            required_java_cached = None
-            required_java = 21
-            auto_install_jdk = True
-            self.manager._jdk_source = "unknown"
             try:
-                meta = get_server_meta(self.manager.current_server)
-                if meta:
-                    mc_version = meta.get("version", "1.20.1")
-                    required_java_cached = meta.get("required_java")
-                    self.manager._jdk_source = meta.get("jdk_source", "system")
-                    auto_install_jdk = meta.get("auto_install_jdk", True)
-                    if meta.get("advanced_mode", False):
-                        java_path = meta.get("java_path", "auto")
-                        use_aikars = meta.get("use_aikars", True)
-                else:
-                    logger.warning(
-                        "No metadata found for '%s'; using fallbacks: mc_version=%s, java=%s",
-                        self.manager.current_server, mc_version, required_java
-                    )
+                return self._start_locked()
             except Exception as e:
-                logger.error("Failed to read metadata: %s", e)
+                # Callers run this through executor.submit(), which swallows
+                # exceptions: Start used to do nothing at all, silently.
+                logger.exception("Server start failed")
+                self.manager.state = ServerState.OFFLINE
+                self.manager._stop_monitors()
+                msg = f"Could not start the server: {e}"
+                self.manager.events.emit(ServerEvent.CONSOLE_LINE, f"[Error] {msg}")
+                self.manager.events.emit(ServerEvent.NOTIFICATION, {"msg": msg, "type": "error"})
+                return False
 
-            port = self.manager.get_server_port(self.manager.current_server)
-            pre_boot_scaffold(server_dir, port=port, eula_accepted=True)
+    def _start_locked(self) -> bool:
+        manager = self.manager
+        name = manager.current_server
+        if not name or manager._shutting_down.is_set():
+            return False
 
-            if java_path == "auto":
-                result = self.manager._resolve_java_bin(server_dir, mc_version, required_java_cached, auto_install_jdk)
-                if result is None:
-                    return False
-                java_bin, required_java = result
+        if manager.server_runner and manager.server_runner.running:
+            manager.events.emit(ServerEvent.CONSOLE_LINE, "[Error] A server is already running.")
+            return False
+
+        manager._stop_monitors()
+        manager.state = ServerState.STARTING
+
+        config = manager.get_config()
+        ram = config.get("ram_allocation", "2G")
+
+        server_dir = os.path.join(SERVERS_DIR, name)
+        mc_version = "1.20.1"
+        java_path = "auto"
+        use_aikars = True
+        required_java_cached = None
+        required_java = 21
+        auto_install_jdk = True
+        manager._jdk_source = "unknown"
+        try:
+            meta = get_server_meta(name)
+            if meta:
+                mc_version = meta.get("version") or "1.20.1"
+                required_java_cached = meta.get("required_java")
+                manager._jdk_source = meta.get("jdk_source", "system")
+                auto_install_jdk = meta.get("auto_install_jdk", True)
+                java_path = meta.get("java_path") or "auto"
+                use_aikars = meta.get("use_aikars", True)
             else:
-                java_bin = java_path
+                logger.warning(
+                    "No metadata found for '%s'; using fallbacks: mc_version=%s, java=%s",
+                    name, mc_version, required_java
+                )
+        except Exception as e:
+            logger.error("Failed to read metadata: %s", e)
 
-            return self.manager._launch_server(ram, java_bin, use_aikars, required_java, config)
+        port = manager.get_server_port(name)
+        pre_boot_scaffold(server_dir, port=port, eula_accepted=True)
+
+        if java_path != "auto" and not os.path.isfile(java_path):
+            # A Java picked in the Launch tab that was uninstalled since.
+            manager.events.emit(
+                ServerEvent.CONSOLE_LINE,
+                f"[Warning] Selected Java not found ({java_path}). Using auto-detection.")
+            java_path = "auto"
+
+        if java_path == "auto":
+            result = manager._resolve_java_bin(server_dir, mc_version, required_java_cached, auto_install_jdk)
+            if result is None:
+                manager.state = ServerState.OFFLINE
+                return False
+            java_bin, required_java = result
+        else:
+            java_bin = java_path
+
+        return manager._launch_server(ram, java_bin, use_aikars, required_java, config)
 
     def stop_server(self) -> None:
         self.manager.state = ServerState.STOPPING

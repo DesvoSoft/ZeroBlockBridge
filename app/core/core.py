@@ -72,7 +72,10 @@ class ZBBManager:
         self._restart_warnings_lock = threading.Lock()
         self._backup_in_progress = False
         self._backup_lock = threading.Lock()
-        
+        # Set by shutdown(): in-flight starts/restarts must not relaunch a
+        # server the app is closing.
+        self._shutting_down = threading.Event()
+
         # Buffers
         self.console_buffer = CircularBuffer(max_size=1000)
         self.tunnel_buffer = CircularBuffer(max_size=1000)
@@ -183,9 +186,42 @@ class ZBBManager:
         migrate_legacy_metadata()
         self._start_tick_loop()
 
-    def select_server(self, server_name: str) -> None:
-        self.current_server = server_name
-        invalidate_meta_cache(server_name)
+    def is_busy(self) -> bool:
+        """True while a server is running or about to be: a start in flight,
+        a watchdog restart waiting out its backoff, or a restart cycle. During
+        all of these `server_runner.running` can be False, yet current_server
+        still belongs to that server."""
+        watchdog = self._watchdog
+        return (self.is_running() or self._start_lock.locked() or self._restart_lock.locked()
+                or (watchdog is not None and watchdog.restart_pending))
+
+    def is_server_active(self, server_name: str) -> bool:
+        """Whether `server_name` is the one running / starting / restarting."""
+        if not self.is_busy():
+            return False
+        runner = self.server_runner
+        return server_name == self.current_server or (runner is not None and runner.server_name == server_name)
+
+    def select_server(self, server_name: str) -> bool:
+        """Point the manager at `server_name`. Refused (False) while another
+        server is busy: repointing then would run commands, backups and crash
+        reports against the wrong server."""
+        if server_name == self.current_server:
+            invalidate_meta_cache(server_name)
+            return True
+        # Taken so a start cannot begin between the check and the assignment.
+        if not self._start_lock.acquire(blocking=False):
+            return False
+        try:
+            watchdog = self._watchdog
+            if (self.is_running() or self._restart_lock.locked()
+                    or (watchdog is not None and watchdog.restart_pending)):
+                return False
+            self.current_server = server_name
+            invalidate_meta_cache(server_name)
+            return True
+        finally:
+            self._start_lock.release()
 
     def _auto_install_java(self, required_java: int) -> Optional[str]:
         try:
@@ -474,8 +510,17 @@ class ZBBManager:
         target = server_name or self.current_server
         if not target: return 25565
         from app.services.server_properties import load_server_properties
-        props = load_server_properties(target)
-        return int(props.get("server-port", 25565))
+        # A hand-edited or half-saved server.properties must not turn Start
+        # into a silent no-op: fall back to the default port.
+        try:
+            port = int(load_server_properties(target).get("server-port", 25565))
+        except (ValueError, OSError) as e:
+            logger.warning("Invalid server-port for %s (%s); using 25565", target, e)
+            return 25565
+        if not 1 <= port <= 65535:
+            logger.warning("server-port %d out of range for %s; using 25565", port, target)
+            return 25565
+        return port
 
     def create_tunnel_for_server(self, server_name: str) -> None:
         self.tunnel_orchestrator.create_tunnel_for_server(server_name)
@@ -532,7 +577,8 @@ class ZBBManager:
 
                 for i in [5, 4, 3, 2, 1]:
                     self._send_system_message(f"Restarting in {i}...")
-                    time.sleep(1)
+                    if self._shutting_down.wait(1):
+                        return
 
                 self._send_system_message("Restarting NOW!")
 
@@ -573,13 +619,23 @@ class ZBBManager:
                     time.sleep(1)
                     timeout -= 1
 
-                time.sleep(5)
+                if self._shutting_down.wait(5):
+                    return
                 if self.start_server():
-                    time.sleep(AppConfig.SERVER_START_WAIT)
+                    if self._shutting_down.wait(AppConfig.SERVER_START_WAIT):
+                        return
                     if self.is_running():
                         self.events.emit(ServerEvent.CONSOLE_LINE, "[System] OK - Scheduled restart completed successfully! Server is back online.")
-                    else:
-                        self.events.emit(ServerEvent.CONSOLE_LINE, "[System] ERROR: Server failed to restart automatically. Please check logs.")
+                        return
+                self.events.emit(ServerEvent.CONSOLE_LINE, "[System] ERROR: Server failed to restart automatically. Please check logs.")
+                self.events.emit(ServerEvent.NOTIFICATION, {
+                    "msg": "Server did not come back after the restart. Check the console.", "type": "error"})
+            except Exception as e:
+                # executor.submit() swallows exceptions: without this a failed
+                # restart left the server down with no trace anywhere.
+                logger.exception("Restart failed")
+                self.events.emit(ServerEvent.CONSOLE_LINE, f"[Error] Restart failed: {e}")
+                self.events.emit(ServerEvent.NOTIFICATION, {"msg": f"Restart failed: {e}", "type": "error"})
             finally:
                 self._restart_lock.release()
 
@@ -641,6 +697,7 @@ class ZBBManager:
         than the sum of all timeouts.
         """
         # 1. Signal the tick loop to exit (non-blocking flag flip)
+        self._shutting_down.set()
         self._tick_running = False
         if self._discord_webhook:
             self._discord_webhook.stop()

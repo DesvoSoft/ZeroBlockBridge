@@ -26,6 +26,7 @@ def _make_manager(**overrides):
     m.state = ServerState.OFFLINE
     m.server_runner = None
     m._start_lock = threading.Lock()
+    m._shutting_down = threading.Event()
     m._backup_lock = threading.Lock()
     m._backup_in_progress = False
     m._tick_running = False
@@ -73,6 +74,49 @@ class TestServerOrchestrator:
         assert result is False
         notifs = [e[1] for e in mgr.events.events if e[0] == ServerEvent.NOTIFICATION]
         assert any(n["type"] == "error" for n in notifs)
+
+    def _start(self, mgr, meta, isfile=True):
+        orch = ServerOrchestrator(mgr)
+        with patch("app.core.orchestrators.check_disk_space", return_value=True), \
+                patch("app.core.orchestrators.get_server_meta", return_value=meta), \
+                patch("app.core.orchestrators.pre_boot_scaffold"), \
+                patch("app.core.orchestrators.os.path.isfile", return_value=isfile):
+            return orch.start_server()
+
+    def test_launch_tab_java_and_aikars_are_honoured(self):
+        mgr = _make_manager()
+        mgr.get_server_port.return_value = 25565
+        self._start(mgr, {"version": "1.20.4", "java_path": "C:/jdk/bin/java.exe", "use_aikars": False})
+
+        args = mgr._launch_server.call_args[0]
+        assert args[1] == "C:/jdk/bin/java.exe" and args[2] is False
+        mgr._resolve_java_bin.assert_not_called()
+
+    def test_missing_selected_java_falls_back_to_auto(self):
+        mgr = _make_manager()
+        mgr.get_server_port.return_value = 25565
+        mgr._resolve_java_bin.return_value = ("auto/java", 17)
+        self._start(mgr, {"version": "1.20.4", "java_path": "C:/gone/java.exe"}, isfile=False)
+
+        assert mgr._launch_server.call_args[0][1] == "auto/java"
+        lines = [e[1] for e in mgr.events.events if e[0] == ServerEvent.CONSOLE_LINE]
+        assert any("Selected Java not found" in line for line in lines)
+
+    def test_unexpected_error_is_reported_not_swallowed(self):
+        mgr = _make_manager()
+        mgr.get_server_port.side_effect = RuntimeError("boom")
+
+        assert self._start(mgr, {"version": "1.20.4"}) is False
+        assert mgr.state == ServerState.OFFLINE
+        notifs = [e[1] for e in mgr.events.events if e[0] == ServerEvent.NOTIFICATION]
+        assert any(n["type"] == "error" and "boom" in n["msg"] for n in notifs)
+
+    def test_start_refused_while_shutting_down(self):
+        mgr = _make_manager()
+        mgr._shutting_down.set()
+
+        assert self._start(mgr, {"version": "1.20.4"}) is False
+        mgr._launch_server.assert_not_called()
 
     def test_stop_sets_state_offline(self):
         runner = MagicMock(running=True)

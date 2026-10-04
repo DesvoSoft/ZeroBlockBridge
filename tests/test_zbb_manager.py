@@ -21,6 +21,58 @@ def manager(event_bus):
         return ZBBManager(event_bus)
 
 
+class TestSelectServer:
+    """current_server must not move while a server is running or about to be."""
+
+    def test_select_when_idle(self, manager):
+        assert manager.select_server("a") is True
+        assert manager.current_server == "a" and not manager.is_busy()
+
+    def test_refused_while_running(self, manager):
+        manager.select_server("a")
+        manager.server_runner = MagicMock(running=True, server_name="a")
+        assert manager.select_server("b") is False
+        assert manager.current_server == "a"
+        assert manager.is_server_active("a") and not manager.is_server_active("b")
+
+    def test_refused_while_start_in_flight(self, manager):
+        manager.select_server("a")
+        with manager._start_lock:
+            assert manager.is_busy()
+            assert manager.select_server("b") is False
+        assert manager.current_server == "a"
+
+    def test_refused_while_watchdog_restart_pending(self, manager):
+        manager.select_server("a")
+        manager.server_runner = MagicMock(running=False, server_name="a")
+        manager._watchdog = MagicMock(restart_pending=True)
+        assert manager.is_busy()
+        assert manager.select_server("b") is False
+        assert manager.is_server_active("a")
+
+    def test_refused_during_restart_cycle(self, manager):
+        manager.select_server("a")
+        with manager._restart_lock:
+            assert manager.select_server("b") is False
+        assert manager.select_server("b") is True
+
+    def test_reselecting_current_always_allowed(self, manager):
+        manager.select_server("a")
+        manager.server_runner = MagicMock(running=True, server_name="a")
+        assert manager.select_server("a") is True
+
+
+class TestServerPort:
+    @pytest.mark.parametrize("raw", ["", "abc", "0", "70000", "-5"])
+    def test_invalid_port_falls_back_to_default(self, manager, raw):
+        with patch("app.services.server_properties.load_server_properties", return_value={"server-port": raw}):
+            assert manager.get_server_port("srv") == 25565
+
+    def test_valid_port(self, manager):
+        with patch("app.services.server_properties.load_server_properties", return_value={"server-port": "25570"}):
+            assert manager.get_server_port("srv") == 25570
+
+
 def _mock_java(major, is_jdk=True, path=None):
     """Create a mock JavaInstallation."""
     j = MagicMock()

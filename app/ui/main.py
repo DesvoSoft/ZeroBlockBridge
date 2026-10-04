@@ -750,7 +750,7 @@ class MCTunnelApp(ctk.CTk):
             self.console_tabs.set("Console")
 
     def on_server_delete(self, server_name):
-        if self.zbb_manager.is_running() and self.zbb_manager.current_server == server_name:
+        if self.zbb_manager.is_server_active(server_name):
             Toast.show(self, "Stop the server before deleting it", toast_type="warning")
             return
         confirmed = ZBBDialog.confirm(
@@ -874,8 +874,9 @@ class MCTunnelApp(ctk.CTk):
         # Any server can be viewed and configured; only the selection of the
         # server that *runs* is locked while one is running.
         self.viewed_server = server_name
-        if not self.zbb_manager.is_running():
-            self.zbb_manager.select_server(server_name)
+        # Refused (and harmless) while another server is running, starting or
+        # waiting for an auto-restart: this one is then only being viewed.
+        self.zbb_manager.select_server(server_name)
         from app.services.settings_manager import SettingsManager
         SettingsManager().set("last_server", server_name)
         self.lbl_dash_title.configure(text=f"{server_name}")
@@ -916,7 +917,8 @@ class MCTunnelApp(ctk.CTk):
         """Header controls for the viewed server: live state when it is the one
         running, plain Offline (start disabled) when another server runs."""
         viewing_running = self._viewing_running_server()
-        other_running = self.zbb_manager.is_running() and not viewing_running
+        other_running = (self.zbb_manager.is_busy()
+                         and self.zbb_manager.current_server != self.viewed_server)
         self._show_run_stop(self.btn_start, self.btn_stop, running=viewing_running,
                             enabled=bool(self.viewed_server) and not other_running, side="right")
         self._start_tooltip.text = (f"Stop {self.zbb_manager.current_server} first — one server runs at a time"
@@ -963,16 +965,6 @@ class MCTunnelApp(ctk.CTk):
         logger.debug("Server Info for Mod Search: %s | MC: %s | Loader: %s", self.viewed_server, mc_version, loader or 'any')
         return (self.viewed_server, mc_version, loader)
 
-    def save_advanced_settings(self, *args):
-        if not self.zbb_manager.current_server: return
-        label = self.var_java_path.get()
-        path = getattr(self, "_java_label_to_path", {}).get(label, "auto")
-        logic.update_server_meta(self.zbb_manager.current_server, {
-            "advanced_mode": self.var_advanced_mode.get(),
-            "java_path": path,
-            "use_aikars": self.var_use_aikars.get(),
-        })
-
     def edit_server_properties(self):
         if not self.viewed_server: return
         ServerPropertiesEditor(self, self.viewed_server, logic, self.zbb_manager)
@@ -1009,13 +1001,20 @@ class MCTunnelApp(ctk.CTk):
         self.after(0, lambda: self.tunnel_console.log(text))
 
     def start_server_action(self):
-        if self.zbb_manager.is_running():
+        if self.zbb_manager.is_busy():
             return
-        if self.viewed_server and self.zbb_manager.current_server != self.viewed_server:
-            self.zbb_manager.select_server(self.viewed_server)
+        if self.viewed_server and not self.zbb_manager.select_server(self.viewed_server):
+            Toast.show(self, "Another server is still starting or restarting", toast_type="warning")
+            return
+        # Immediate feedback, and no second click while Java is being resolved
+        # (detection, bytecode scan, JDK download) before the process exists.
+        self.btn_start.configure(state="disabled", fg_color=AppConfig.COLOR_BTN_GHOST)
+        self.lbl_status.configure(text="● Preparing…", text_color=AppConfig.COLOR_STATUS_STARTING)
 
         def _start():
-            self.zbb_manager.start_server()
+            if not self.zbb_manager.start_server():
+                # No STOPPED follows a start that never spawned a process.
+                self.on_server_stopped()
         self.executor.submit(_start)
 
     def _show_run_stop(self, btn_run, btn_stop, running: bool, enabled: bool = True, side: str = "left"):
@@ -1380,8 +1379,23 @@ class MCTunnelApp(ctk.CTk):
             Toast.show(self, f"Failed to load server: {e}", toast_type="error")
 
     def on_close(self):
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
         self._save_window_state()
-        self.withdraw()
+        if self._status_tick_job is not None:
+            self.after_cancel(self._status_tick_job)
+            self._status_tick_job = None
+        server_running = self.zbb_manager.is_running()
+        if server_running:
+            # Stay visible while the world saves: a hidden window that takes
+            # half a minute to exit looks closed, and relaunching then hits
+            # the single-instance lock.
+            self.lbl_status.configure(text="● Stopping… saving world", text_color=AppConfig.COLOR_STATUS_STARTING)
+            Toast.show(self, "Stopping the server and saving the world before closing…",
+                       toast_type="info", duration=60000)
+        else:
+            self.withdraw()
 
         # SettingsManager debounces writes 500ms — a change right before
         # close (e.g. toggling a webhook event in Settings) could otherwise
@@ -1405,7 +1419,10 @@ class MCTunnelApp(ctk.CTk):
                 self._shutdown_event.set()
 
         threading.Thread(target=_do_shutdown, daemon=True, name="AppShutdown").start()
-        self._poll_shutdown(deadline=time.monotonic() + 8.0)
+        # Must outlast ServerRunner.stop()'s graceful wait: destroying the
+        # window ends the process, and the Job Object then kills the JVM.
+        grace = AppConfig.SERVER_STOP_TIMEOUT + 15 if server_running else 8.0
+        self._poll_shutdown(deadline=time.monotonic() + grace)
 
     def _kill_orphan_processes(self):
         """Force-kill any subprocesses still alive after graceful shutdown."""
