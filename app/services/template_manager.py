@@ -46,11 +46,17 @@ def load_template(name: str) -> dict | None:
     if not os.path.exists(path):
         return None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("Failed to read template %s: %s", name, exc)
         return None
+    if not isinstance(data, dict):
+        # Users drop their own files in config/templates: a list-shaped one
+        # used to break the template menu, and with it the wizard.
+        logger.warning("Template %s is not a JSON object, ignoring it", name)
+        return None
+    return data
 
 
 def save_template(name: str, wizard_data: dict, description: str = "") -> None:

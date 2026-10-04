@@ -451,7 +451,7 @@ class AppSettingsDialog(ZBBToplevel):
 
         card = self._card(
             scroll, "Downloaded Java runtimes",
-            "Runtimes ZBB downloaded automatically. Deleting one is safe —\n"
+            "Runtimes ZBB downloaded automatically. Deleting one is safe — "
             "it re-downloads on the next launch of a server that needs it.",
         )
         self._jdk_rows_frame = ctk.CTkFrame(card, fg_color="transparent")

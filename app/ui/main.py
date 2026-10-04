@@ -865,8 +865,11 @@ class MCTunnelApp(ctk.CTk):
             if entered is None:
                 return
             entered = entered.strip() or suggested_name
-            if os.path.isdir(os.path.join(SERVERS_DIR, entered)):
-                Toast.show(self, f"A server named '{entered}' already exists", toast_type="error")
+            # Same rules as the wizard: the name becomes a folder.
+            from app.core.provisioning import validate_server_name
+            error = validate_server_name(entered)
+            if error:
+                Toast.show(self, error, toast_type="error")
                 initial = entered
                 continue
             new_name = entered
