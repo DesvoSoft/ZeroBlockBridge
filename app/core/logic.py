@@ -837,36 +837,45 @@ class ServerRunner:
             return "\n".join(list(self._console_buffer)[-self._CONSOLE_SNAPSHOT_TAIL:])
 
     def _parse_player_count(self, line):
-        # "\.?": Bedrock players joining through Geyser/Floodgate get a "." prefix.
-        join_match = re.search(r': (\.?\w+) joined the game', line)
-        if join_match:
-            player = join_match.group(1)
-            with self._players_lock:
+        event = parse_join_leave(line)
+        if event is None:
+            return
+        player, joined = event
+        with self._players_lock:
+            if joined:
                 self.connected_players.add(player)
-                new_count = len(self.connected_players)
-                snapshot = list(self.connected_players)
-                changed = new_count != self.player_count
-                if changed:
-                    self.player_count = new_count
-            # Emit outside the lock: EventBus callbacks must never run while
-            # holding _players_lock.
+            else:
+                self.connected_players.discard(player)
+            new_count = len(self.connected_players)
+            snapshot = list(self.connected_players)
+            changed = new_count != self.player_count
             if changed:
-                self.events.emit(ServerEvent.PLAYER_COUNT, new_count)
-                self.events.emit(ServerEvent.PLAYER_LIST, snapshot)
-        else:
-            leave_match = re.search(r': (\.?\w+) left the game', line)
-            if leave_match:
-                player = leave_match.group(1)
-                with self._players_lock:
-                    self.connected_players.discard(player)
-                    new_count = len(self.connected_players)
-                    snapshot = list(self.connected_players)
-                    changed = new_count != self.player_count
-                    if changed:
-                        self.player_count = new_count
-                if changed:
-                    self.events.emit(ServerEvent.PLAYER_COUNT, new_count)
-                    self.events.emit(ServerEvent.PLAYER_LIST, snapshot)
+                self.player_count = new_count
+        # Emit outside the lock: EventBus callbacks must never run while
+        # holding _players_lock.
+        if changed:
+            self.events.emit(ServerEvent.PLAYER_COUNT, new_count)
+            self.events.emit(ServerEvent.PLAYER_LIST, snapshot)
+
+
+# "\.?": Bedrock players joining through Geyser/Floodgate get a "." prefix.
+_JOIN_LEAVE_RE = re.compile(
+    r"(\.?\w+)(?: \(formerly known as \.?\w+\))? (joined|left) the game")
+
+
+def parse_join_leave(line: str) -> Optional[tuple[str, bool]]:
+    """(player, joined) when `line` is the server announcing a join or leave.
+
+    The whole message after the log prefix must be the announcement. A plain
+    substring search also matched chat ("<Steve> x: Notch joined the game"),
+    letting any player add phantom players to the count and the history.
+    """
+    message = line.split("]: ", 1)[1] if "]: " in line else line
+    match = _JOIN_LEAVE_RE.fullmatch(message.strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2) == "joined"
+
 
 def save_server_icon(server_name, image_path):
     try:

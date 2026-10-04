@@ -695,3 +695,21 @@ class TestServerRunnerPlayerParsing:
         runner._parse_player_count("[20:01:02] [Server thread/INFO]: <Bob> Steve joined the game lol")
         assert runner.connected_players == set()
 
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("[20:01:02] [Server thread/INFO]: Steve joined the game", ("Steve", True)),
+    ("[20:01:02 INFO]: Steve left the game", ("Steve", False)),
+    ("[20:01:02] [Server thread/INFO] [minecraft/MinecraftServer]: .Phone_1 joined the game", (".Phone_1", True)),
+    ("[20:01:02] [Server thread/INFO]: Steve (formerly known as Alex) joined the game", ("Steve", True)),
+    ("Steve joined the game", ("Steve", True)),
+    # Chat and broadcasts must never count as a join or leave.
+    ("[20:01:02] [Server thread/INFO]: <Bob> x: Notch joined the game", None),
+    ("[20:01:02] [Async Chat Thread - #1/INFO]: <Bob> Notch left the game", None),
+    ("[20:01:02] [Server thread/INFO]: [Server] Notch joined the game", None),
+    ("[20:01:02] [Server thread/INFO]: [Not Secure] <Bob> : Notch joined the game", None),
+    ("[20:01:02] [Server thread/INFO]: Steve joined the game lol", None),
+])
+def test_parse_join_leave(line, expected):
+    from app.core.logic import parse_join_leave
+    assert parse_join_leave(line) == expected

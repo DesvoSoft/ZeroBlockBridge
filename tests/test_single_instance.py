@@ -20,8 +20,8 @@ class TestSingleInstanceLock:
     def test_acquire_writes_pid(self, lock_path):
         lock = SingleInstanceLock(lock_path)
         lock.try_acquire()
-        content = lock_path.read_text().strip()
-        assert content == str(os.getpid())
+        content = lock_path.read_text().split()
+        assert content[0] == str(os.getpid())
 
     def test_second_instance_fails(self, lock_path):
         lock1 = SingleInstanceLock(lock_path)
@@ -54,6 +54,24 @@ class TestSingleInstanceLock:
         lock_path.write_text("99999")
         lock = SingleInstanceLock(lock_path)
         with patch.object(lock, "_is_pid_alive", return_value=True):
+            assert lock.try_acquire() is False
+
+    def test_reused_pid_of_another_process_is_stale(self, lock_path):
+        # Hard kill, then the OS hands the same pid to an unrelated process.
+        lock_path.write_text(f"{os.getpid()} 1000.0")
+        lock = SingleInstanceLock(lock_path)
+        assert lock.try_acquire() is True
+
+    def test_own_running_instance_is_recognised(self, lock_path):
+        first = SingleInstanceLock(lock_path)
+        assert first.try_acquire() is True
+        assert SingleInstanceLock(lock_path).try_acquire() is False
+
+    def test_unremovable_stale_lock_does_not_recurse(self, lock_path):
+        lock_path.write_text("99999")
+        lock = SingleInstanceLock(lock_path)
+        with patch.object(lock, "_is_pid_alive", return_value=False), \
+                patch("pathlib.Path.unlink", side_effect=PermissionError("locked")):
             assert lock.try_acquire() is False
 
     def test_missing_ok_unlink(self, lock_path):
