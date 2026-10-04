@@ -321,7 +321,7 @@ def test_provision_server_routes_log_to_console_events(manager):
     lines = []
     manager.events.subscribe(ServerEvent.CONSOLE_LINE, lines.append)
 
-    def fake_provision(self, config, progress=None):
+    def fake_provision(self, config, progress=None, should_cancel=None):
         self._log("[System] hello from provisioner")
         return ProvisionResult(True, config["name"])
 

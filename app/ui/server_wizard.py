@@ -3,6 +3,7 @@ import logging
 import psutil
 import threading
 from app.core.constants import SERVERS_DIR
+from app.core.provisioning import validate_port, validate_server_name
 from app.core.version_manager import VersionManager
 from app.core.app_config import AppConfig
 from app.services.java_detector import JavaDetector, get_required_java
@@ -39,6 +40,7 @@ class ServerWizard(ZBBToplevel):
         self.minsize(650, 650)
 
         self.on_complete_callback = on_complete_callback
+        self._completed = False
         self.current_step = 1
         self.total_steps = 6
         
@@ -177,9 +179,12 @@ class ServerWizard(ZBBToplevel):
         
         ctk.CTkLabel(self.content_frame, text="Server Name:", font=AppConfig.FONT_LABEL).pack(anchor="w", pady=(0, 5))
         self.entry_name = ctk.CTkEntry(self.content_frame, placeholder_text="my-awesome-server", corner_radius=AppConfig.RADIUS_BTN, height=36)
-        self.entry_name.pack(fill="x", pady=(0, 15))
+        self.entry_name.pack(fill="x")
         if self.wizard_data["name"]:
             self.entry_name.insert(0, self.wizard_data["name"])
+        self.lbl_name_error = ctk.CTkLabel(self.content_frame, text="", anchor="w", height=18,
+                                           font=AppConfig.FONT_BODY_SMALL, text_color=AppConfig.COLOR_STATUS_ERROR)
+        self.lbl_name_error.pack(fill="x", pady=(2, 0))
             
         ctk.CTkLabel(self.content_frame, text="Custom Location:", font=AppConfig.FONT_LABEL).pack(anchor="w", pady=(0, 5))
         loc_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
@@ -658,7 +663,10 @@ class ServerWizard(ZBBToplevel):
         # Playit.gg Port
         ctk.CTkLabel(p, text="Playit.gg Tunnel Port:", font=AppConfig.FONT_LABEL).pack(anchor="w", pady=(0, 5))
         self.entry_port = ctk.CTkEntry(p, placeholder_text="25565", corner_radius=AppConfig.RADIUS_BTN, height=36)
-        self.entry_port.pack(fill="x", pady=(0, 10))
+        self.entry_port.pack(fill="x")
+        self.lbl_port_error = ctk.CTkLabel(p, text="", anchor="w", height=18,
+                                           font=AppConfig.FONT_BODY_SMALL, text_color=AppConfig.COLOR_STATUS_ERROR)
+        self.lbl_port_error.pack(fill="x", pady=(2, 0))
         if self.wizard_data.get("playit_port"):
             self.entry_port.insert(0, str(self.wizard_data["playit_port"]))
 
@@ -749,8 +757,10 @@ class ServerWizard(ZBBToplevel):
         if self.current_step == 1:
             name = self.entry_name.get().strip()
             loc = self.entry_location.get().strip()
-            if not name:
+            error = validate_server_name(name)
+            if error:
                 self.entry_name.configure(border_color=AppConfig.COLOR_BTN_DANGER)
+                self.lbl_name_error.configure(text=error)
                 return
             self.wizard_data["name"] = name
             self.wizard_data["location"] = loc
@@ -768,12 +778,23 @@ class ServerWizard(ZBBToplevel):
             self._collect_step4_fields()
 
         elif self.current_step == 5:
+            port_text = self.entry_port.get().strip()
+            if port_text and validate_port(port_text) is None:
+                self.entry_port.configure(border_color=AppConfig.COLOR_BTN_DANGER)
+                self.lbl_port_error.configure(text="Use a port between 1 and 65535.")
+                return
             self._collect_step5_fields()
 
         elif self.current_step == 6:
+            if self._completed:
+                return  # a second click while the progress dialog opens
+            self._completed = True
             self.wizard_data["start_after_creation"] = self.var_start_after_creation.get()
-            self.on_complete_callback(self.wizard_data)
+            callback, data = self.on_complete_callback, self.wizard_data
+            # Close first: building the progress dialog pumps the event loop,
+            # and a still-visible Create button could be clicked again.
             self.destroy()
+            callback(data)
             return
 
         self.current_step += 1

@@ -116,6 +116,66 @@ class TestProvision:
 
         env.update_meta.assert_any_call("srv", {"ram": 4096})
 
+    def test_failed_download_leaves_no_server_folder(self, make_env):
+        env = make_env(download_ok=False)
+        (env.servers_dir / "srv").mkdir()  # what create_server_directory leaves behind
+        (env.servers_dir / "srv").rmdir()
+
+        def failing_download(name, engine, version, progress_cb):
+            d = env.servers_dir / name
+            d.mkdir()
+            (d / "metadata.json").write_text("{}")
+            return None
+        env.download.side_effect = failing_download
+
+        result = env.run()
+        assert not result.ok and not result.cancelled
+        assert not (env.servers_dir / "srv").exists()  # the same name can be retried
+
+    def test_exception_midway_cleans_up(self, make_env):
+        env = make_env()
+        env.scaffold.side_effect = RuntimeError("disk full")
+        result = env.run()
+        assert not result.ok and "disk full" in result.error
+        assert not (env.servers_dir / "srv").exists()
+
+    def test_cancel_during_download_stops_and_cleans_up(self, make_env):
+        env = make_env()
+        cancelled = {"now": False}
+
+        def slow_download(name, engine, version, progress_cb):
+            d = env.servers_dir / name
+            d.mkdir()
+            (d / "server.jar").write_bytes(b"partial")
+            cancelled["now"] = True
+            progress_cb(0.5)  # raises ProvisionCancelled
+            raise AssertionError("download kept going after cancel")
+        env.download.side_effect = slow_download
+
+        result = env.provisioner.provision(
+            {"name": "srv", "version": "1.20.4", "type": "Vanilla", "location": str(env.servers_dir)},
+            lambda value, text=None: None, should_cancel=lambda: cancelled["now"])
+        assert result.cancelled and not result.ok
+        assert not (env.servers_dir / "srv").exists()
+        assert env.tunnels == []
+
+    def test_existing_server_is_never_deleted_by_a_duplicate_name(self, make_env):
+        env = make_env()
+        existing = env.servers_dir / "srv"
+        existing.mkdir()
+        (existing / "world.dat").write_text("precious")
+        result = env.run()
+        assert not result.ok and "already exists" in result.error
+        assert (existing / "world.dat").read_text() == "precious"
+
+    @pytest.mark.parametrize("port", ["0", "99999", "abc", "-1"])
+    def test_bad_port_is_rejected_before_anything_is_created(self, make_env, port):
+        env = make_env()
+        result = env.run(playit_port=port)
+        assert not result.ok and "port" in result.error.lower()
+        env.download.assert_not_called()
+        assert not (env.servers_dir / "srv").exists()
+
     def test_progress_never_moves_backwards(self, make_env):
         env = make_env(java_cached=False, bytecode_java=21)
         env.run(icon_path="icon.png")
@@ -212,3 +272,32 @@ class TestProvision:
 
         assert not result.ok and result.error == "bad properties"
         assert any("[Error] Installation failed: bad properties" in line for line in env.lines)
+
+
+class TestValidateServerName:
+    @pytest.mark.parametrize("name", ["survival", "My Server 2", "smp-1.21", "café_world"])
+    def test_plain_names_are_accepted(self, tmp_path, name):
+        from app.core.provisioning import validate_server_name
+        assert validate_server_name(name, str(tmp_path)) is None
+
+    @pytest.mark.parametrize("name", [
+        "", "   ", "a/b", "..\\x", "a:b", "what?", "CON", "nul", "com1.txt", "trailing.", ".hidden", "x" * 65,
+        "tab\there",
+    ])
+    def test_unusable_names_are_rejected(self, tmp_path, name):
+        from app.core.provisioning import validate_server_name
+        assert validate_server_name(name, str(tmp_path))
+
+    def test_duplicate_ignores_case(self, tmp_path):
+        from app.core.provisioning import validate_server_name
+        (tmp_path / "Survival").mkdir()
+        assert "already exists" in validate_server_name("survival", str(tmp_path))
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("25565", 25565), (" 25570 ", 25570), (1, 1), ("65535", 65535),
+    ("0", None), ("65536", None), ("", None), (None, None), ("abc", None),
+])
+def test_validate_port(value, expected):
+    from app.core.provisioning import validate_port
+    assert validate_port(value) == expected

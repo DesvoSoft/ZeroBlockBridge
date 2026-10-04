@@ -1069,11 +1069,17 @@ class DownloadProgressDialog(ZBBToplevel):
         self.transient(master)
         self.wait_visibility()
         self.grab_set()
-        self.protocol("WM_DELETE_WINDOW", self.close)
-        
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
     def _on_cancel(self):
+        # The worker polls `cancelled`; the dialog stays up (as "Cancelling")
+        # until the worker acknowledges and its owner closes it.
         self.cancelled = True
-        self.close()
+        try:
+            self.btn_cancel.configure(state="disabled", text="Cancelling…")
+            self.label.configure(text="Cancelling…")
+        except tk.TclError as e:
+            logger.debug("Cancel state not shown: %s", e)
         
     def update_progress(self, val, status_text=None):
         # Callable from worker threads: marshal to the Tk main loop first

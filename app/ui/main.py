@@ -1215,12 +1215,18 @@ class MCTunnelApp(ctk.CTk):
         dialog = DownloadProgressDialog(self, title=f"Installing {config['name']}...")
 
         def _provision():
-            result = self.zbb_manager.provision_server(config, dialog.update_progress)
+            result = self.zbb_manager.provision_server(
+                config, dialog.update_progress, should_cancel=lambda: dialog.cancelled)
             if result.ok:
                 self.after(0, lambda: self._on_download_complete(
                     dialog, result.name, config.get("start_after_creation", False)))
+                return
+            self.after(0, dialog.close)
+            if result.cancelled:
+                self.after(0, lambda: Toast.show(self, f"Creation of '{result.name}' cancelled", toast_type="info"))
             else:
-                self.after(0, dialog.close)
+                self.after(0, lambda: Toast.show(
+                    self, f"Could not create '{result.name}': {result.error}", toast_type="error", duration=8000))
 
         self.executor.submit(_provision)
 
@@ -1242,11 +1248,23 @@ class MCTunnelApp(ctk.CTk):
 
     def start_tunnel(self):
         self._show_run_stop(self.btn_tunnel_start, self.btn_tunnel_stop, running=True, enabled=False)
-        self.zbb_manager.start_tunnel()
+        try:
+            self.zbb_manager.start_tunnel()
+        except Exception as e:
+            logger.exception("Tunnel start failed")
+            Toast.show(self, f"Could not start the tunnel: {e}", toast_type="error")
+            self.on_tunnel_status({"status": "Offline", "skip_debounce": True})
 
     def stop_tunnel(self):
-        self.zbb_manager.stop_tunnel()
-        self._show_run_stop(self.btn_tunnel_start, self.btn_tunnel_stop, running=False)
+        # Off the Tk thread: killing the agent waits up to ~3s for it to exit.
+        self._show_run_stop(self.btn_tunnel_start, self.btn_tunnel_stop, running=True, enabled=False)
+
+        def _stop():
+            try:
+                self.zbb_manager.stop_tunnel()
+            finally:
+                self.after(0, lambda: self.on_tunnel_status({"status": "Offline", "skip_debounce": True}))
+        self.executor.submit(_stop)
 
     def reset_tunnel(self):
         msg = (
@@ -1270,10 +1288,13 @@ class MCTunnelApp(ctk.CTk):
 
     def on_tunnel_status(self, data):
         if not data: return
-        if not data.get("skip_debounce"):
-            from app.core.statemanager import schedule_update as _schedule_tunnel_update
-            if not _schedule_tunnel_update(data):
-                return
+        from app.core import statemanager
+        if data.get("skip_debounce"):
+            # Applied unconditionally: the next real status must not be
+            # mistaken for a repeat of the one shown before this.
+            statemanager.reset()
+        elif not statemanager.schedule_update(data):
+            return
         status = data.get("status", "Offline")
         ip = data.get("ip", None)
         dns = data.get("dns", None)

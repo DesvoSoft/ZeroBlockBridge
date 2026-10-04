@@ -533,7 +533,7 @@ class ZBBManager:
         self.tunnel_orchestrator.create_tunnel_for_server(server_name)
 
     # --- Provisioning ---
-    def provision_server(self, config: dict, progress=None):
+    def provision_server(self, config: dict, progress=None, should_cancel=None):
         """Create a server from wizard config (blocking; call off the UI
         thread). Returns a ProvisionResult; console output goes to
         CONSOLE_LINE."""
@@ -544,7 +544,7 @@ class ZBBManager:
             create_tunnel=self.create_tunnel_for_server,
             jdk_manager=JdkManagerInstance,
         )
-        return provisioner.provision(config, progress)
+        return provisioner.provision(config, progress, should_cancel)
 
     def start_tunnel(self) -> None:
         self.tunnel_orchestrator.start_tunnel()

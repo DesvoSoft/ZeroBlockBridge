@@ -9,6 +9,8 @@ CONSOLE_LINE).
 
 import logging
 import os
+import re
+import shutil
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -32,6 +34,48 @@ _P_DONE = 1.0
 SIMPLE_JAR_ENGINES = ("Vanilla", "Paper", "Purpur")
 INSTALLER_ENGINES = ("Fabric", "Forge")
 
+MAX_SERVER_NAME_LENGTH = 64
+_INVALID_NAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                           *(f"LPT{i}" for i in range(1, 10))}
+
+
+class ProvisionCancelled(Exception):
+    """The user cancelled server creation."""
+
+
+def validate_server_name(name: str, servers_dir: str = str(SERVERS_DIR)) -> Optional[str]:
+    """Why `name` cannot be a server folder, or None when it can. The name
+    becomes a directory under servers/, so it must be a plain, portable file
+    name that no existing server already uses (ignoring case, as Windows does)."""
+    name = (name or "").strip()
+    if not name:
+        return "Enter a server name."
+    if len(name) > MAX_SERVER_NAME_LENGTH:
+        return f"Use at most {MAX_SERVER_NAME_LENGTH} characters."
+    if _INVALID_NAME_CHARS_RE.search(name):
+        return 'A server name cannot contain < > : " / \\ | ? *'
+    if name.startswith(".") or name.endswith((".", " ")):
+        return "A server name cannot start with a dot or end with a dot or space."
+    if name.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+        return f"'{name}' is a name Windows reserves. Pick another one."
+    try:
+        existing = {entry.lower() for entry in os.listdir(servers_dir)}
+    except OSError:
+        existing = set()
+    if name.lower() in existing:
+        return f"A server named '{name}' already exists."
+    return None
+
+
+def validate_port(value) -> Optional[int]:
+    """The port as an int when it is a valid TCP port, else None."""
+    try:
+        port = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
 
 @dataclass
 class ProvisionResult:
@@ -39,6 +83,7 @@ class ProvisionResult:
     name: str
     error: Optional[str] = None
     required_java: Optional[int] = None
+    cancelled: bool = False
 
 
 def resolve_required_java(bytecode_java: Optional[int], version_map_java: int) -> int:
@@ -73,6 +118,8 @@ class ServerProvisioner:
         self._jar_wait_seconds = jar_wait_seconds
         self._jar_poll_interval = jar_poll_interval
         self._sleep = sleep
+        # Custom-location folder this run created (removed again on failure).
+        self._created_target = None
 
     @property
     def jdk_manager(self):
@@ -84,20 +131,50 @@ class ServerProvisioner:
     # ------------------------------------------------------------------
     # Entry point
     # ------------------------------------------------------------------
-    def provision(self, config: dict, progress: Optional[ProgressFn] = None) -> ProvisionResult:
-        progress = progress or (lambda value, text=None: None)
+    def provision(self, config: dict, progress: Optional[ProgressFn] = None,
+                  should_cancel: Optional[Callable[[], bool]] = None) -> ProvisionResult:
+        """Create the server described by `config`. Nothing is left behind on
+        failure or cancellation: a half-created folder would show up in the
+        server list and block retrying with the same name."""
+        report = progress or (lambda value, text=None: None)
         name = config["name"]
+
+        def check_cancelled():
+            if should_cancel is not None and should_cancel():
+                raise ProvisionCancelled()
+
+        def progress(value, text=None):
+            # Also polled from inside downloads, so Cancel takes effect
+            # mid-transfer instead of after a 300 MB JDK.
+            check_cancelled()
+            report(value, text)
+
+        error = validate_server_name(name, self._servers_dir)
+        if error is None and config.get("playit_port") not in (None, "") \
+                and validate_port(config["playit_port"]) is None:
+            error = f"Invalid server port: {config['playit_port']} (use 1-65535)."
+        if error:
+            self._log(f"[Error] {error}")
+            return ProvisionResult(False, name, error)
+
+        self._created_target = None
         try:
             error = self._prepare_location(config)
             if error:
+                # Nothing in servers/ is ours yet (the name may have been
+                # taken meanwhile): only undo the custom-location folder.
                 self._log(f"[Error] {error}")
+                self._cleanup(name, remove_server_dir=False)
                 return ProvisionResult(False, name, error)
 
             if not self._install_server_jar(config, progress):
+                check_cancelled()
                 error = f"Failed to create server '{name}'. Check the log for details."
                 self._log(f"[Error] {error}")
+                self._cleanup(name)
                 return ProvisionResult(False, name, error)
 
+            check_cancelled()
             self._log("[System] Installation success. Applying settings...")
             self._apply_settings(config, progress)
             required_java = self._resolve_and_install_java(config, progress)
@@ -105,12 +182,38 @@ class ServerProvisioner:
             progress(_P_TUNNEL, "Setting up Playit tunnel...")
             self._log(f"[System] Server '{name}' created successfully.")
             self._create_tunnel(name)
-            progress(_P_DONE, "Server ready!")
+            report(_P_DONE, "Server ready!")
             return ProvisionResult(True, name, required_java=required_java)
+        except ProvisionCancelled:
+            self._log(f"[System] Creation of '{name}' cancelled.")
+            self._cleanup(name)
+            return ProvisionResult(False, name, "Cancelled.", cancelled=True)
         except Exception as e:
             logger.exception("Provisioning failed for %s", name)
             self._log(f"[Error] Installation failed: {e}")
+            self._cleanup(name)
             return ProvisionResult(False, name, str(e))
+
+    def _cleanup(self, name: str, remove_server_dir: bool = True) -> None:
+        """Remove what this run created (the link first, never its target's
+        contents through it)."""
+        path = os.path.join(self._servers_dir, name)
+        try:
+            if not remove_server_dir:
+                pass
+            elif os.path.islink(path):
+                os.unlink(path)
+            elif os.path.lexists(path):
+                try:
+                    os.rmdir(path)  # a junction, or an empty folder
+                except OSError:
+                    shutil.rmtree(path)
+        except OSError as e:
+            logger.warning("Could not remove unfinished server %s: %s", name, e)
+        logic.invalidate_meta_cache(name)
+        if self._created_target and os.path.isdir(self._created_target):
+            shutil.rmtree(self._created_target, ignore_errors=True)
+        self._created_target = None
 
     # ------------------------------------------------------------------
     # Steps
@@ -128,7 +231,10 @@ class ServerProvisioner:
             return None
         target_path = os.path.join(custom_loc, name)
         try:
+            existed = os.path.exists(target_path)
             os.makedirs(target_path, exist_ok=True)
+            if not existed:
+                self._created_target = target_path
             logic.create_junction(target_path, link_path)
         except OSError as e:
             return f"Failed to map custom location: {e}"
@@ -165,8 +271,7 @@ class ServerProvisioner:
         progress(_P_SCAFFOLD, "Configuring server environment...")
         self._log("[System] Scaffolding server environment...")
         from app.services.scaffolder import pre_boot_scaffold
-        port_str = config.get("playit_port")
-        port = int(port_str) if port_str and str(port_str).isdigit() else self._get_server_port(name)
+        port = validate_port(config.get("playit_port")) or self._get_server_port(name)
         pre_boot_scaffold(self._server_dir(name), port=port, eula_accepted=True, config=config)
         self._log("[System] Environment ready (eula.txt, server.properties, directories).")
         meta = {}
