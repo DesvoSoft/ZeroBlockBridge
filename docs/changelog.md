@@ -8,6 +8,51 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.3.0] — 2026-10-04
+
+### Added
+- **Performance tab** — memory, players online and lag warnings of the running server over the last 15 minutes, hour, 6 hours or the whole session, next to the Mods tab. Works on every server type; nothing is sent to the server.
+- **spark integration** — on servers that run spark (bundled with Paper and Purpur 1.21+, a mod on Fabric/Forge) the Performance tab also charts real TPS and shows tick time, and offers **Health report** and a **profiler** whose report link opens from the tab. ZBB's once-a-minute `spark tps` poll is kept out of the console panel.
+- **Scheduled commands** — console commands on a timer (every N minutes or daily at a time), per server, in Properties → Automation: announcements, `save-all`, anything you would type yourself. They pass the same safety check as typed commands.
+- **Backup copy** — Settings → Storage can copy every new backup to a second folder (another drive, a USB disk, or a OneDrive / Google Drive / Dropbox folder) with its own "copies to keep".
+- Stop is available from the moment Start is clicked and cancels a launch that is still resolving Java.
+- The properties editor validates RAM (against the PC's memory), ports, max players and every Automation field before saving, and names the field that is wrong.
+- The server wizard validates the server name (characters, names Windows reserves, duplicates ignoring case) and the port, and shows why a name is rejected.
+
+### Changed
+- **Console throughput** — console lines are rendered in batches instead of one by one: 5000 lines that used to take 12 seconds to appear (and held the server's output back for as long) now take 50 ms. The view follows new lines only while it is scrolled to the bottom.
+- Stopping a server waits 30 seconds for the world to save before forcing it (was 10). Closing the app while a server runs keeps the window open with a "saving world" notice until the server has stopped.
+- The server's console is read and written as UTF-8, so accented and non-Latin chat, MOTDs and commands are no longer mangled.
+- Backups of a running server flush the world first (`save-off`, `save-all flush`, `save-on`) and are written under a temporary name until complete.
+- The Launch tab's Java choice and Aikar's flags switch are honoured on their own; they used to need a hidden "advanced mode" flag.
+- Exported `.zbbpack` files keep the server's mods and plugins; only the engine jars are left out.
+- The zombie check accepts any reply from the server's main thread, not only the English `list` reply, so plugins that reword it no longer cause restarts.
+- Version lists in the wizard appear in one paint, and the search filters after typing pauses.
+- A failed or cancelled server creation removes what it created; Cancel now really cancels, including mid-download.
+- Destructive confirmations no longer respond to Enter.
+- Playit: a crashed agent is restarted, the shown address is the one of the server's own tunnel, and stopping the tunnel only ends ZBB's agent (not an officially installed one).
+
+### Fixed
+- Selecting another server while one was starting, restarting or waiting for an auto-restart could launch the wrong server or point commands, backups and the delete guard at the wrong one.
+- Aikar's flags prevented Java 8 servers (Minecraft 1.16.5 and older) from starting.
+- The RAM and Java chosen in the creation wizard were ignored (every server was created with 2048 MB).
+- Saving properties turned settings missing from `server.properties` into `false` or empty (structures, mob spawning, world name).
+- Restoring a backup could delete another server named `<name>_bak`, and failed on servers added from an existing folder.
+- Downloads were not retried after a dropped connection and could leave a truncated file in place of a working mod.
+- An empty or invalid server port made Start do nothing, with no message.
+- The auto-restart budget was never refilled, however long the server had run.
+- A scheduled restart with an interval of 0, or an invalid daily time, caused a restart loop or silently stopped auto-backups.
+- `metadata.json`, player lists (whitelist, operators, bans), player history and settings could be emptied when the file was briefly unreadable; all are now written atomically and left alone when they cannot be read.
+- The Discord webhook token could end up in `zbb.log` on a network error.
+- `_JAVA_OPTIONS` made every installed Java be detected as "Java 512".
+- Minecraft 26.x made the version list refetch from five sites on every launch, and reset it when offline.
+- An interrupted Java download left a half-extracted runtime that was then used.
+- Chat messages could fake "joined the game" lines and add phantom players.
+- Restoring a minimised window dropped all but the last 100 console lines.
+- Player names, kick and ban reasons with line breaks could inject a second console command.
+- `.mrpack` imports ignored `server-overrides/`, and could be made to download from any address.
+- Many smaller fixes: sidebar selection after a reload, mod list state after deleting or cancelling, stale mod search results, restart warnings skipped by a late check, playtime lost when the app was killed. See `docs/QA-2026-10.md`.
+
 ## [2.2.0] — 2026-09-20
 
 ### Added
