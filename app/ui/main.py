@@ -328,14 +328,6 @@ class MCTunnelApp(ctk.CTk):
         self.btn_config.pack(side="right", padx=(2, 10))
         ToolTip(self.btn_config, "Server settings")
 
-        self.btn_performance = ctk.CTkButton(
-            self.status_hero_row, text="", image=icon("chart", 14), width=36, height=36,
-            corner_radius=AppConfig.RADIUS_BTN, fg_color="transparent", hover_color=_ghost_hover,
-            command=self.open_performance,
-        )
-        self.btn_performance.pack(side="right", padx=2)
-        ToolTip(self.btn_performance, "Performance history")
-
         self.btn_open_folder = ctk.CTkButton(
             self.status_hero_row, text="", image=icon("folder", 13), width=36, height=36,
             corner_radius=AppConfig.RADIUS_BTN, fg_color="transparent", hover_color=_ghost_hover,
@@ -511,6 +503,8 @@ class MCTunnelApp(ctk.CTk):
         # Players tab: built on first visit like Mods (_ensure_players_panel).
         self.console_tabs.add("Players")
         self.console_tabs.add("Mods")
+        # Performance tab: built on first visit as well (_ensure_performance_panel).
+        self.console_tabs.add("Performance")
         self._installed_mods_count = 0
         self._refresh_tab_labels()
         self._update_mods_tab_state()
@@ -521,6 +515,8 @@ class MCTunnelApp(ctk.CTk):
             self._ensure_modrinth_browser()
         elif self.console_tabs.get() == "Players":
             self._ensure_players_panel()
+        elif self.console_tabs.get() == "Performance":
+            self._ensure_performance_panel()
         from app.services.settings_manager import SettingsManager
         SettingsManager().set("last_console_tab", self.console_tabs.get())
 
@@ -533,6 +529,19 @@ class MCTunnelApp(ctk.CTk):
             get_server=lambda: self.viewed_server)
         self.players_panel.pack(fill="both", expand=True)
         self.players_panel.update_idletasks()
+
+    def _ensure_performance_panel(self):
+        if hasattr(self, "performance_panel"):
+            # Hidden tabs stop redrawing; catch up the moment it is shown.
+            self.performance_panel.refresh()
+            return
+        from app.ui.performance_panel import PerformancePanel
+        self.performance_panel = PerformancePanel(
+            self.console_tabs.tab("Performance"), self.zbb_manager,
+            get_memory_limit_mb=logic.get_server_ram,
+            is_showing=lambda: self.console_tabs.get() == "Performance")
+        self.performance_panel.pack(fill="both", expand=True)
+        self.performance_panel.update_idletasks()
 
     def show_players_tab(self):
         if not self.viewed_server:
@@ -735,7 +744,7 @@ class MCTunnelApp(ctk.CTk):
             return
         self.on_server_select(last_server)
         last_tab = settings.get("last_console_tab")
-        if last_tab in ("Tunnel Log", "Players", "Mods") and self._tab_enabled(last_tab):
+        if last_tab in ("Tunnel Log", "Players", "Mods", "Performance") and self._tab_enabled(last_tab):
             self.console_tabs.set(last_tab)
             self._on_console_tab_changed()
 
@@ -1107,7 +1116,8 @@ class MCTunnelApp(ctk.CTk):
         self.after(0, _apply)
 
     # tab name -> icon; the button text is the name plus a live count
-    _TAB_ICONS = {"Console": "terminal", "Tunnel Log": "link", "Players": "user", "Mods": "package"}
+    _TAB_ICONS = {"Console": "terminal", "Tunnel Log": "link", "Players": "user", "Mods": "package",
+                  "Performance": "chart"}
     # Tabs with a count reserve room for a two-digit one up front. A label that
     # grows ("Mods" -> "Mods (9)") widened the whole tab bar, which then
     # re-centered and redrew every tab button visibly (clipped, torn labels).
@@ -1207,16 +1217,6 @@ class MCTunnelApp(ctk.CTk):
             self.lbl_ram.configure(text=format_memory(used) if used else "")
             self._ram_tooltip.text = memory_tooltip(limit) if used and limit else ""
         self.after(0, _apply)
-
-    def open_performance(self):
-        if getattr(self, "performance_window", None) is not None and self.performance_window.winfo_exists():
-            self.performance_window.lift()
-            self.performance_window.focus()
-            return
-        from app.ui.performance_dialog import PerformanceDialog
-        server = self.zbb_manager.performance.snapshot()["server"] or self.zbb_manager.current_server
-        limit = logic.get_server_ram(server) if server else None
-        self.performance_window = PerformanceDialog(self, self.zbb_manager, memory_limit_mb=limit)
 
     def open_app_settings(self):
         if getattr(self, "app_settings_window", None) is not None and self.app_settings_window.winfo_exists():

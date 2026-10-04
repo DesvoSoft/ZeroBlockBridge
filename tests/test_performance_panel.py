@@ -1,10 +1,10 @@
-"""Chart geometry of the Performance dialog (pure functions)."""
+"""Chart geometry of the Performance tab (pure functions)."""
 
 import datetime
 
 import pytest
 
-from app.ui.performance_dialog import _PAD_BOTTOM, _PAD_LEFT, _PAD_RIGHT, _PAD_TOP, nice_ceiling, plot_points
+from app.ui.performance_panel import _PAD_BOTTOM, _PAD_LEFT, _PAD_RIGHT, _PAD_TOP, nice_ceiling, plot_points
 
 T0 = datetime.datetime(2026, 10, 5, 12, 0, 0)
 W, H = 400, 200
