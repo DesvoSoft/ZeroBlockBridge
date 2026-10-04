@@ -254,34 +254,43 @@ class JdkManager:
         archive_ext = ".tar.gz" if url.endswith((".tar.gz", ".tgz")) else ".zip"
         archive_path = tmp_dir / f"jdk{archive_ext}"
 
-        last_error = None
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                self._download_file(url, archive_path)
-                if expected_checksum:
-                    if not _verify_checksum(archive_path, expected_checksum):
-                        archive_path.unlink(missing_ok=True)
-                        raise JdkIntegrityError(f"Checksum mismatch for JDK {version}")
-                else:
-                    logger.warning("No checksum available for JDK %d — skipping verification", version)
+        # Extracted next to the cache dir and renamed into place only when
+        # complete: an app kill or a full disk mid-extraction must not leave
+        # a cache dir whose bin/java already exists but whose runtime is not
+        # all there (it was then reported as a valid JDK forever).
+        extract_dir = tmp_dir / "extract"
+        last_error: Exception = JdkDownloadError(f"JDK {version} download failed")
+        try:
+            for attempt in range(1, MAX_RETRIES + 1):
+                try:
+                    self._download_file(url, archive_path)
+                    if expected_checksum:
+                        if not _verify_checksum(archive_path, expected_checksum):
+                            raise JdkIntegrityError(f"Checksum mismatch for JDK {version}")
+                    else:
+                        logger.warning("No checksum available for JDK %d — skipping verification", version)
 
-                self._extract_archive(archive_path, cache_dir)
-                archive_path.unlink(missing_ok=True)
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                return str(cache_dir)
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                    self._extract_archive(archive_path, extract_dir)
+                    if _find_java_binary(extract_dir) is None:
+                        raise JdkError(f"JDK {version} archive has no java binary")
+                    os.replace(extract_dir, cache_dir)
+                    return str(cache_dir)
+                except Exception as exc:
+                    # Dropped connections and bad downloads are worth another
+                    # try; they used to abort the install on the first one.
+                    last_error = exc
+                    logger.warning("JDK install attempt %d/%d failed: %s", attempt, MAX_RETRIES, exc)
+                    archive_path.unlink(missing_ok=True)
+                    if attempt < MAX_RETRIES:
+                        import time
+                        time.sleep(RETRY_DELAY)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-            except (JdkDownloadError, JdkIntegrityError):
-                raise
-            except Exception as exc:
-                last_error = str(exc)
-                logger.warning("JDK download attempt %d/%d failed: %s", attempt, MAX_RETRIES, last_error)
-                if attempt < MAX_RETRIES:
-                    import time
-                    time.sleep(RETRY_DELAY)
-                else:
-                    raise JdkDownloadError(f"JDK download failed after {MAX_RETRIES} attempts: {last_error}")
-
-        raise JdkDownloadError(f"JDK download failed: {last_error}")
+        if isinstance(last_error, JdkError):
+            raise last_error
+        raise JdkDownloadError(f"JDK download failed after {MAX_RETRIES} attempts: {last_error}")
 
     def _download_file(self, url: str, dest: Path):
         try:

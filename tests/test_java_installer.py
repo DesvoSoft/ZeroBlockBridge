@@ -21,6 +21,13 @@ from app.services.java_installer import (
 )
 
 
+def _fake_extract(_archive, dest_dir):
+    """Stand-in for a real extraction: what makes a folder a usable JDK."""
+    bin_dir = Path(dest_dir) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / _java_exe_name()).write_bytes(b"java")
+
+
 class TestHelpers:
     @pytest.mark.parametrize("platform, expected", [
         ("win32", "windows"),
@@ -167,7 +174,8 @@ class TestJdkManager:
         cache_dir = tmp_path / "jdks"
 
         with patch("app.services.java_installer._JDK_CACHE_DIR", cache_dir), \
-             patch("app.services.java_installer.JdkManager._extract_zip") as mock_extract:
+             patch("app.services.java_installer.JdkManager._extract_zip",
+                   side_effect=_fake_extract) as mock_extract:
 
             mgr = JdkManager()
             result = mgr._download_and_install(17)
@@ -175,6 +183,48 @@ class TestJdkManager:
             mock_dl.assert_called_once()
             mock_verify.assert_called_once()
             mock_extract.assert_called_once()
+            # Extracted aside, then moved into place complete; no leftovers.
+            assert (cache_dir / "jdk17" / "bin").is_dir()
+            assert not (cache_dir / "jdk17.tmp").exists()
+
+    @patch("app.services.java_installer._fetch_asset_info")
+    @patch("app.services.java_installer.JdkManager._download_file")
+    @patch("app.services.java_installer._verify_checksum", return_value=True)
+    def test_interrupted_extraction_never_looks_like_a_valid_jdk(self, mock_verify, mock_dl, mock_fetch, tmp_path):
+        mock_fetch.return_value = {"url": "https://example.com/jdk.zip", "checksum": "ABC123", "version": "17.0.1"}
+        cache_dir = tmp_path / "jdks"
+
+        def dies_midway(_archive, dest):
+            _fake_extract(_archive, dest)  # bin/java already written...
+            raise OSError("disk full")     # ...when the extraction fails
+
+        with patch("app.services.java_installer._JDK_CACHE_DIR", cache_dir), \
+             patch("app.services.java_installer.JdkManager._extract_zip", side_effect=dies_midway), \
+             patch("time.sleep"):
+            mgr = JdkManager()
+            with pytest.raises(JdkDownloadError):
+                mgr._download_and_install(17)
+            assert mgr.get_java_path(17) is None
+        assert not (cache_dir / "jdk17").exists() and not (cache_dir / "jdk17.tmp").exists()
+
+    @patch("app.services.java_installer._fetch_asset_info")
+    @patch("app.services.java_installer._verify_checksum", return_value=True)
+    def test_dropped_download_is_retried(self, mock_verify, mock_fetch, tmp_path):
+        mock_fetch.return_value = {"url": "https://example.com/jdk.zip", "checksum": "ABC123", "version": "17.0.1"}
+        cache_dir = tmp_path / "jdks"
+        attempts = []
+
+        def flaky(self_, url, dest):
+            attempts.append(dest)
+            if len(attempts) == 1:
+                raise JdkDownloadError("No internet connection during JDK download")
+
+        with patch("app.services.java_installer._JDK_CACHE_DIR", cache_dir), \
+             patch("app.services.java_installer.JdkManager._download_file", flaky), \
+             patch("app.services.java_installer.JdkManager._extract_zip", side_effect=_fake_extract), \
+             patch("time.sleep"):
+            assert "jdk17" in JdkManager()._download_and_install(17)
+        assert len(attempts) == 2
 
     @patch("app.services.java_installer._fetch_asset_info")
     def test_download_and_install_checksum_mismatch(self, mock_fetch, tmp_path):
@@ -463,7 +513,7 @@ class TestExtractArchive:
         info = {"url": "https://example.com/jdk.tar.gz", "checksum": ""}
         with patch.object(mod, "_fetch_asset_info", return_value=info), \
              patch.object(JdkManager, "_download_file") as mock_download, \
-             patch.object(JdkManager, "_extract_archive") as mock_extract:
+             patch.object(JdkManager, "_extract_archive", side_effect=_fake_extract) as mock_extract:
             mgr._download_and_install(17)
             archive_arg = mock_download.call_args[0][1]
             assert str(archive_arg).endswith(".tar.gz")

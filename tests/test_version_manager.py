@@ -103,27 +103,34 @@ class TestVersionManagerLoadCache:
         assert "1.21.11" in vm.cache["Vanilla"]
 
     @patch("builtins.open", new_callable=mock_open, read_data=json.dumps({
-        "last_updated": None,
-        "Vanilla": ["1.20.1"],
-        "Fabric": ["1.20.1"],
-        "Forge": ["26.1.2"],
-        "Paper": ["1.20.1"],
-        "Purpur": ["1.20.1"],
+        "last_updated": datetime.datetime.now().isoformat(),
+        "Vanilla": ["26.3", "1.21.11"],
+        "Fabric": ["26.3"],
+        "Forge": ["26.3", "26.1.2"],
+        "Paper": ["26.2"],
+        "Purpur": ["26.2"],
     }))
     @patch("app.core.version_manager.os.path.exists", return_value=True)
+    @patch("app.core.version_manager.VersionManager._fetch_all_versions")
     @patch("app.core.version_manager.VersionManager._fetch_defaults_sync")
-    def test_stale_forge_version_triggers_refresh(self, mock_fetch, mock_exists, mock_file):
-        mock_fetch.return_value = {
-            "last_updated": None,
-            "Vanilla": ["1.21.11"],
-            "Fabric": ["1.21.11"],
-            "Forge": ["1.21.1"],
-            "Paper": ["1.21.11"],
-            "Purpur": ["1.21.11"],
-        }
+    def test_year_based_versions_are_not_treated_as_stale(self, mock_defaults, mock_fetch, mock_exists, mock_file):
+        # Minecraft 26.x: a fresh cache must load as-is, with no blocking
+        # network refetch on every launch.
         vm = VersionManager()
-        vm.cache = vm._load_cache()
-        assert vm.cache["last_updated"] is None
+        cache = vm._load_cache()
+        assert cache["Forge"] == ["26.3", "26.1.2"] and cache["Paper"] == ["26.2"]
+        mock_defaults.assert_not_called()
+        mock_fetch.assert_not_called()
+
+    @patch("app.core.version_manager.os.path.exists", return_value=False)
+    def test_offline_refresh_keeps_cache_and_timestamp(self, mock_exists):
+        vm = VersionManager()
+        vm.cache = {"last_updated": "2026-01-01T00:00:00", "Vanilla": ["26.3"]}
+        with patch.object(vm, "_fetch_all_versions", return_value={}), \
+                patch.object(vm, "_save_cache") as save:
+            vm.refresh_versions()
+        save.assert_not_called()
+        assert vm.cache == {"last_updated": "2026-01-01T00:00:00", "Vanilla": ["26.3"]}
 
     @patch("builtins.open", new_callable=mock_open, read_data=json.dumps({
         "last_updated": datetime.datetime.now().isoformat(),
@@ -548,14 +555,11 @@ class TestVersionManagerSaveCache:
             vm.refresh_versions()
             mock_save.assert_called_once()
 
-    @patch("app.core.version_manager.os.path.exists", return_value=False)
-    def test_save_cache_writes_json(self, mock_exists):
-        vm = VersionManager()
-        with patch("builtins.open", mock_open()) as mock_file:
-            with patch("app.core.version_manager.VERSIONS_CACHE_FILE") as mock_path:
-                mock_path.parent.mkdir = MagicMock()
-                vm._save_cache()
-                mock_file.assert_called_once()
-                handle = mock_file()
-                written = "".join(call[0][0] for call in handle.write.call_args_list)
-                assert "Vanilla" in written
+    def test_save_cache_writes_json(self, tmp_path):
+        with patch("app.core.version_manager.os.path.exists", return_value=False):
+            vm = VersionManager()
+        target = tmp_path / "config" / "versions_cache.json"
+        with patch("app.core.version_manager.VERSIONS_CACHE_FILE", target):
+            vm._save_cache()
+        assert "Vanilla" in json.loads(target.read_text(encoding="utf-8"))
+        assert [p.name for p in target.parent.iterdir()] == ["versions_cache.json"]  # no temp left

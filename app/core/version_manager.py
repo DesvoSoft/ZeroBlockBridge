@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 logger = logging.getLogger(__name__)
 from app.core.app_config import AppConfig
 from app.core.constants import (
-    VERSIONS_CACHE_FILE, 
+    atomic_write_json,
+    VERSIONS_CACHE_FILE,
     VANILLA_MANIFEST_URL, 
     FABRIC_META_URL, 
     FORGE_PROMOTIONS_URL
@@ -98,18 +99,11 @@ class VersionManager:
                     logger.info("Detected stale Fabric loader versions in cache. Forcing refresh.")
                     return self._get_default_cache()
 
-                forge_versions = data.get("Forge", [])
-                if forge_versions:
-                    first = forge_versions[0]
-                    if not first.startswith("1."):
-                        logger.info("Detected stale Forge loader versions in cache. Forcing refresh.")
-                        return self._fetch_defaults_sync()
-
-                for key in ("Paper", "Purpur"):
-                    versions = data.get(key, [])
-                    if versions and not versions[0].startswith("1."):
-                        logger.info("Detected stale %s versions in cache. Forcing refresh.", key)
-                        return self._fetch_defaults_sync()
+                # No "must start with 1." check for Forge/Paper/Purpur: since
+                # the year-based versions (26.x) it flagged every healthy
+                # cache as stale, forcing a blocking five-API refetch on each
+                # launch and, offline, overwriting the cache with defaults.
+                # A genuinely old cache is replaced by the age checks below.
 
                 last_updated = data.get("last_updated")
                 if last_updated:
@@ -284,9 +278,7 @@ class VersionManager:
     def _save_cache(self):
         """Persists current version cache to disk."""
         try:
-            VERSIONS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            with open(VERSIONS_CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.cache, f, indent=4)
+            atomic_write_json(VERSIONS_CACHE_FILE, self.cache)
         except Exception as e:
             logger.error("Failed to save version cache: %s", e)
 
@@ -330,6 +322,12 @@ class VersionManager:
         # Fetch outside cache_lock: HTTP to 5 APIs (10s timeout each) must not
         # block get_versions() callers (UI thread) waiting on the lock.
         results = self._fetch_all_versions(timeout=10)
+        if not results:
+            # Offline: keep what we have and its timestamp, so the next
+            # launch tries again instead of trusting stale data for 24h.
+            logger.info("Server version refresh failed (no source reachable); keeping the cache.")
+            self._notify_callbacks()
+            return
         with self.cache_lock:
             new_cache = self.cache.copy()
             for key, versions in results.items():
